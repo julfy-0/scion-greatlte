@@ -1,0 +1,4 @@
+# HakiOS defconfig for the Samsung Galaxy Note8 (greatlte, SM-N950FD, Exynos 8895).
+#include common_defconfig
+#include exynos8895.config
+#include greatlte.config

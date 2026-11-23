@@ -1,0 +1,36 @@
+--- a/src/panfrost/lib/genxml/decode.c	2026-10-24 22:45:37
++++ b/src/panfrost/lib/genxml/decode.c	2026-10-24 22:45:48
+@@ -344,7 +344,11 @@
+    if (temp.dimension == MALI_TEXTURE_DIMENSION_CUBE)
+       plane_count *= 6;
+ 
+-   for (unsigned i = 0; i < plane_count; ++i)
++   /* A null texture (Panfrost's descriptor for an unbound slot) has no planes: say so rather
++    * than read address 0, which aborted the process being decoded (Redwood). */
++   if (!temp.surfaces)
++      pandecode_log(ctx, "(no planes: a null texture)\n");
++   for (unsigned i = 0; temp.surfaces && i < plane_count; ++i)
+       DUMP_ADDR(ctx, PLANE, temp.surfaces + i * pan_size(PLANE), "Plane %u:\n",
+                 i);
+ #else
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c	2026-10-25 00:06:52
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c	2026-10-25 00:07:04
+@@ -1501,9 +1501,16 @@
+          mapped_ubo = sysvals;
+       } else {
+          struct pipe_constant_buffer *cb = &buf->cb[src.ubo];
+-         assert(!cb->buffer && cb->user_buffer &&
+-                "only user buffers use this path");
+ 
++         /* Redwood (the Exynos 990 port's Metal): a pushed word outside what was bound reads
++          * 0 instead of the memory after it. Metal binds a constant buffer by an offset into a
++          * buffer and lets a shader declare more than is left; reading past the binding here
++          * read past the mapping, and the window server died in this memcpy (25 October).
++          * A bound real buffer (no user pointer) reads 0 the same way, rather than NULL. */
++         if (!cb->user_buffer || src.offset + 4 > cb->buffer_size) {
++            push_cpu[i] = 0;
++            continue;
++         }
+          mapped_ubo = cb->user_buffer + cb->buffer_offset;
+       }
+ 

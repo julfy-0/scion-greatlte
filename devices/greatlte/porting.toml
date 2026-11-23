@@ -1,0 +1,121 @@
+# SPDX-License-Identifier: MIT-0
+# The Galaxy Note8's porting record in UniXNU's format.
+schema_version = 1
+
+[device]
+name = "greatlte"
+soc = "Exynos 8895"
+os_profile = "ios-16.5-20F66"
+summary = "Samsung Galaxy Note8 (SM-N950FD, Exynos 8895, 6 GB RAM) running iOS 16.5 (20F66) on XNU via greatloader S-Boot shim. Device-verified on 19-20 November 2026: 8 CPU cores (4x A53 @ 1.69 GHz + 4x M2 @ 1.794 GHz) and 3.97 GiB high-bank DRAM, ACPM DVFS firmware (MIF 1.794 GHz, INT 667 MHz, G3D 546 MHz), Mali-G71 MP20 Panfrost OpenGL ES 3.1 with rounded UI shader fix and sRGB gamut fix for Safari, DECON_F hardware page-flipping (fb_flip=1) + S6E3HA6 AOR brightness slider and sleep/wake, S6SY761 touch + Wacom W9018 S Pen, GPIO keys with 3s Bixby+VolDown warm reboot to TWRP preserving pmsg-ramoops-0, native Exynos 8895 UFS root, MAX77865 fuel gauge + 7.5-10 W charging, and Broadcom BCM4361 B0 PCIe Wi-Fi (en0)."
+
+[[area]]
+id = "configuration"
+status = "device-verified"
+components = []
+paths = ["board.toml", "porting.toml", "device.conf", "configs/*", "shim/*", "mkimage.sh"]
+inputs = ["Samsung Galaxy Note8 SM-N950FD (greatlte), Exynos 8895: 4x Cortex-A53 + 4x Exynos M2, Mali-G71 MP20, 6 GB LPDDR4X RAM."]
+configuration = ["configs/greatlte_defconfig and configs/greatlte.config; shim/mkadt_dreamlte.py."]
+procedure = ["make greatlte_defconfig && make kernel, then devices/greatlte/mkimage.sh."]
+findings = ["All verified drivers enabled in greatlte.config and packed via mkimage.sh."]
+completion = ["Builds and boots iOS 16.5 SpringBoard with GPU, Wi-Fi, touch, S Pen, brightness, sleep/wake, and fast charging."]
+limits = ["Cameras, sensors, and cellular remain open."]
+next_action = ["Port Exynos 8895 TMU/haptic and investigate cameras/sensors."]
+evidence = []
+
+[[area]]
+id = "firmware"
+status = "device-verified"
+components = []
+paths = ["shim/*"]
+inputs = ["Samsung S-Boot loads greatloader (shim/loader.c) wrapped as an Android boot image."]
+configuration = ["Non-verbose centered bold white greatloader splash; wakes UFS W-LUN 0xD0, unmasks DECON trigger, builds Exynos 8895 ADT (artwork-display-gamut=sRGB, /arm-io/wlan), and jumps to XNU at EL1."]
+procedure = ["S-Boot -> BOOT partition -> greatloader -> XNU (EL1)."]
+findings = ["Warm PMU SWRESET (0x16480400) with INFORM2=0x12345678, INFORM3=0x12345674 reboots straight into TWRP with zero DRAM bit decay in pmsg-ramoops-0 (0x92004000)."]
+completion = ["Clean boot into iOS 16.5 and reliable warm return to TWRP."]
+limits = ["No UEFI layer; bare-metal S-Boot shim."]
+next_action = ["Maintain shim compatibility with future XNU boot-args."]
+evidence = []
+
+[[area]]
+id = "cpu"
+status = "device-verified"
+components = []
+paths = ["drivers/core/hakios.exynos_acpm.c", "drivers/core/hakios.exynos8895_acpm_dvfs_fw.h"]
+inputs = ["4x Cortex-A53 (0x100-0x103) + 4x Exynos M2 (0x000-0x003); GIC-400 at 0x10201000/0x10202000; ACPM IPC at 0x16440000 / SRAM 0x16500000."]
+configuration = ["small_cores_after=0; exynos8895_acpm_dvfs.fw (23,552 bytes, 0x2c plugin stride) loaded into ACPM SRAM pid=3 base=0x3800 and attached on ch 4; DVFS requests on ch 0 with ACPM_VCLK_TYPE 0x0B040000."]
+procedure = ["Set MIF=1794000, INT=667000, CPUCL0=1690000, CPUCL1=1794000, G3D=546000 kHz."]
+findings = ["2.314 GHz on CPUCL1 is valid only for 1-2 active M2 cores; 1.794 GHz is the stable 4-core ceiling in Samsung's DVFS table."]
+completion = ["All 8 cores and buses run at full multi-core speed."]
+limits = ["Static boost frequencies rather than dynamic per-load governor."]
+next_action = ["Wire Exynos 8895 TMU thermal throttling into ACPM DVFS."]
+evidence = []
+
+[[area]]
+id = "memory"
+status = "device-verified"
+components = []
+paths = ["shim/mkadt_dreamlte.py"]
+inputs = ["6 GB DRAM split into 2 GB low bank (0x80000000-0xFFFFFFFF) and 4 GB high bank (0x880000000-0x97FFFFFFF)."]
+configuration = ["dram-base=0x880000000, dram-size=0x70000000, hakios-extra-ram=<0x8f2000000, 0x8e000000> (~3.97 GiB), reserving 0x8f0000000-0x8f2000000 for UFS_PROBE_DMA and PRAM."]
+procedure = ["Expose contiguous high bank via patch 1512 hakios-extra-ram."]
+findings = ["~2.06 GB available free memory under SpringBoard + Safari + Wi-Fi with 0 MB compressed."]
+completion = ["3.97 GiB managed by XNU."]
+limits = ["Fragmented low 2 GB bank left unused except fixed 32-bit DMA buffers (0xD4000000 DPU, 0xDA000000 UFS)."]
+next_action = ["Audit safe free ranges in low bank if more than 4 GiB is needed."]
+evidence = []
+
+[[area]]
+id = "display"
+status = "device-verified"
+components = []
+paths = ["drivers/gpu/hakios.exynos_dpu.c", "drivers/gpu/hakios.s6e3ha8.c"]
+inputs = ["S6E3HA6 1440x2960 AMOLED on DSIM0 (0x12870000), DECON0 (0x12860000), DPP (0x12850000), DPU_DMA (0x128B0000)."]
+configuration = ["fb_flip=1 fb_rt=1 ca_vbl=1 panel=1 panel_blank=1 brightness_bridge=2 touch_blank=0; artwork-display-gamut=sRGB."]
+procedure = ["Hardware page-flipping on G0 at 60 Hz; AOR brightness control and sleep/wake over DSIM0 (panel_reset_mode=0 + panel_restore_all=1 on 8895, event-driven hasBlankedScreen, brightness pushed before display=1, double-tap-only wake in inject.c)."]
+findings = ["Setting artwork-display-gamut=sRGB fixes WebKit/Safari 10-bit black tile rendering and removes p3c shader warnings. VGF0 raises IDMA_CFG_ERR_IMG_HEIGHT_ROTATION (0x10) and freezes scan-out if forced."]
+completion = ["Tear-free page-flipping, working Control Center brightness slider, and Power-button screen sleep/wake."]
+limits = ["CPU scales 1125x2313 -> 1440x2960 (~5-8 ms/frame; 44 fps with ca_vbl=1) because VGF0 scaler rejects."]
+next_action = ["Investigate Exynos 8895 VGF0 rotation/height constraint in RTL."]
+evidence = []
+
+[[area]]
+id = "gpu"
+status = "device-verified"
+components = []
+paths = ["drivers/gpu/hakios.mali.c", "drivers/gpu/hakios.mali.cpp", "tools/mesa/hakios-drm/hakios.drm.c", "tools/mesa/z-panfrost-xnu-perf.patch", "userland/src/eagl.c"]
+inputs = ["Mali-G71 MP20 (Mimir, GPU_ID 0x60a00001) at 0x13900000; PMU G3D at 0x164840E0."]
+configuration = ["mali=9 gpu=1; GPU_ID >> 16 aliased from 0x60a0 to 0x6000 for Mesa 25.0.7 Panfrost; 546 MHz via ACPM DVFS."]
+procedure = ["CoreAnimation renders OpenGL ES 3.1 through OSMesa/Panfrost into IOSurfaces with batched submits, shared completion page, pooled syncobj snapshots, xnu_idle_seq, seed-tracked D-cache cleans, client-wrapped zero-copy IOSurface import, and GPU mirror blits."]
+findings = ["Panfrost derivative fwidth() bug on Mali-G71 fixed in eagl.c fragment_start (#define fwidth(x) ((x)*0.0 + 0.02)); viva-gpu-derived batching/completion-page/zero-copy optimizations cut GPU wait from ~3.1 ms to ~1.5-1.8 ms, eliminated steady-state IOSurface refills, and brought Home swipes from ~20-21 ms down to ~11-15 ms (60 fps)."]
+completion = ["Hardware-accelerated OpenGL ES 3.1 rendering at 546 MHz with ~11-15 ms Home swipe frame times."]
+limits = ["CalendarWidgetExtension DYLD unnest crash."]
+next_action = ["Inspect CalendarWidgetExtension if needed."]
+evidence = []
+
+[[area]]
+id = "network"
+status = "device-verified"
+components = []
+paths = ["drivers/wifi/hakios.exynos_pcie.c", "drivers/wifi/hakios.brcmfmac.c", "drivers/bluetooth/hakios.bcm4361_bt.c", "userland/src/inject_media.c"]
+inputs = ["Broadcom BCM4361 B0 (14e4:441f rev 03, SEMCO 82 33) on pcie0@116A0000 and UART_BT@10830000."]
+configuration = ["wifi_pcie=6 wifi_pcie_ungate=1 wifi_vendor=0 brcmfmac=8 wifi_pcie_coherent=1 brcmfmac_tcm_idx=1 wifi=1; firmware bcmdhd_sta.bin_b0, nvram.txt_r02j_b0, bcmdhd_clm.blob, mac.info in root/fw/."]
+procedure = ["Exynos 8895 PHY/PCS tables + split 3-viewport iATU (CFG0 0x11BFF000, BAR2 3 MB at 0x11800000, BAR0 CPU 0x11B00000 -> PCI 0x11C00000) + brcmfmac + /arm-io/wlan ADT node; AirPlay infra-only hooks in inject_media.c."]
+findings = ["PCIe Gen1 x1 link up in 6.23 ms, OTP CIS matched nvram.txt_r02j_b0, firmware booted, en0 registered and joined Wi-Fi from iOS Settings. Hooking APConnectivityHelper (event 2/8 + AWDL solo support) and stubbing APSRealTimePTPClock in inject_media.c unblocked Control Center AirPlay _raop._tcp discovery and RealTimeAudio streaming."]
+completion = ["Wi-Fi scanning, association, DHCP, internet, and AirPlay _raop._tcp discovery/audio streaming working."]
+limits = ["No awdl0 P2P AirPlay interface; AirPlay 1 RealTimeAudio (_raop._tcp) verified via infra-only Wi-Fi."]
+next_action = ["Maintain Wi-Fi and AirPlay infra-only support."]
+evidence = []
+
+[[area]]
+id = "power"
+status = "device-verified"
+components = []
+paths = ["drivers/power/hakios.max77705.c"]
+inputs = ["Maxim MAX77865 on hsi2c_32 (0x10970000, USI13 0x1082102C mode 0xA, GPE5-6/7 0x109800C0)."]
+configuration = ["max77705=1 max77705_chg=1."]
+procedure = ["Poll 0x36 fuel gauge (fg_resistor=1 -> 156.25 uA/LSB, 0.5 mAh/LSB, FG_TEMP 0x08) and tune 0x69 charger (CHG_CNFG_09=1500 mA, CHG_CNFG_02=2000 mA within 0-45 C)."]
+findings = ["Verified battery %/mV/mA/temp reporting in iOS and active +755 mA net charging while running SpringBoard."]
+completion = ["Accurate battery telemetry and 7.5-10 W USB/AC charging working."]
+limits = ["No system suspend."]
+next_action = ["Optional MUIC 0x4A cable-type differentiation."]
+evidence = []

@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MIT-0
+# The Galaxy Note8's identity for UniXNU's device catalog (https://unixnu.com/porting/records).
+# Built from Scion-Project/scion-kernel (HakiOS) with devices/greatlte and greatloader S-Boot shim.
+schema_version = 2
+
+[board]
+name = "greatlte"
+soc = "Exynos 8895"
+os_profile = "ios-16.5-20F66"
+description = "Samsung Galaxy Note8 (greatlte, SM-N950FD, Exynos 8895): HakiOS, iOS 16.5 on XNU via greatloader S-Boot shim"
+
+[components]
+include = []

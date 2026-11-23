@@ -1,0 +1,52 @@
+diff --git a/osfmk/console/serial_general.c b/osfmk/console/serial_general.c
+index b1ca47a..533c1f9 100644
+--- a/osfmk/console/serial_general.c
++++ b/osfmk/console/serial_general.c
+@@ -155,9 +155,12 @@ console_printbuf_state_init(struct console_printbuf_state * data, int write_on_n
+ 	}
+ }
+ 
++extern void loader_log_putc(char c);
++
+ void
+ console_printbuf_putc(int ch, void * arg)
+ {
++	loader_log_putc((char)ch);
+ 	struct console_printbuf_state * info = (struct console_printbuf_state *)arg;
+ 	info->total += 1;
+ 	if (info->pos < (SERIAL_CONS_BUF_SIZE - 1)) {
+diff --git a/osfmk/kern/printf.c b/osfmk/kern/printf.c
+index e44008f..7dd3018 100644
+--- a/osfmk/kern/printf.c
++++ b/osfmk/kern/printf.c
+@@ -842,9 +842,12 @@ bsd_log_unlock(void)
+ 
+ extern int disableConsoleOutput;
+ 
++extern void loader_log_putc(char c);
++
+ void
+ conslog_putc(char c)
+ {
++	loader_log_putc(c);
+ 	if (!disableConsoleOutput) {
+ 		console_write_char(c);
+ 	}
+@@ -919,6 +922,8 @@ consdebug_putc(char c)
+ 
+ 	if (!console_is_serial() && !disable_serial_output) {
+ 		PE_kputc(c);
++	} else {
++		loader_log_putc(c);
+ 	}
+ }
+ 
+@@ -933,6 +938,8 @@ consdebug_putc_unbuffered(char c)
+ 
+ 	if (!console_is_serial() && !disable_serial_output) {
+ 		PE_kputc(c);
++	} else {
++		loader_log_putc(c);
+ 	}
+ }
+ 

@@ -1,0 +1,231 @@
+XNU Panfrost performance optimizations (from viva-gpu):
+- Support BGRA, RGBA, RGhA (RGBA16F), A008, L008 in osmesa_surface_resource()
+- Direct pooled syncobj snapshots (drmSyncobjSnapshotXNU / drmSyncobjReleaseXNU) without sync_file fds
+- Submit sequence tracking (xnu_idle_seq) to skip WAIT_BO when already completed
+
+--- a/src/gallium/targets/osmesa/osmesa_target.c
++++ b/src/gallium/targets/osmesa/osmesa_target.c
+@@ -129,10 +129,25 @@
+    struct winsys_handle handle = { .type = WINSYS_HANDLE_TYPE_FD };
+ 
+    if (gpu_fd < 0 || hakios_drm_surface(gpu_fd, &s) != 0)
+       return NULL;
+-   if (s.pixel_format != 0x42475241 /* 'BGRA' */ || s.planes != 0)
++   if (s.planes != 0)
+       return NULL;
++   switch (s.pixel_format) {
++   case 0x42475241: /* 'BGRA' */ templ.format = PIPE_FORMAT_B8G8R8A8_UNORM; break;
++   case 0:          /* client-wrapped BGRA */
++      if (s.row_bytes < s.width * 4)
++         return NULL;
++      templ.format = PIPE_FORMAT_B8G8R8A8_UNORM;
++      break;
++   case 0x52474241: /* 'RGBA' */ templ.format = PIPE_FORMAT_R8G8B8A8_UNORM; break;
++   case 0x52476841: /* 'RGhA' */ templ.format = PIPE_FORMAT_R16G16B16A16_FLOAT; break;
++   case 0x41303038: /* 'A008' */ templ.format = PIPE_FORMAT_A8_UNORM; break;
++   case 0x4c303038: /* 'L008' */ templ.format = PIPE_FORMAT_L8_UNORM; break;
++   case 0x4c413038: /* 'LA08' */ templ.format = PIPE_FORMAT_L8A8_UNORM; break;
++   default:
++      return NULL;
++   }
+    /* (the surface comes in as Linux's buffers come in by file descriptor: see hakios-drm) */
+    templ.width0 = s.width;
+    templ.height0 = s.height;
+    handle.handle = surface;
+--- a/src/gallium/drivers/panfrost/pan_bo.c
++++ b/src/gallium/drivers/panfrost/pan_bo.c
+@@ -181,18 +181,44 @@ panfrost_bo_wait(struct panfrost_bo *bo, int64_t timeout_ns, bool wait_readers)
+       if (!wait_readers && !(bo->gpu_access & PAN_BO_ACCESS_WRITE))
+          return true;
+    }
+ 
++#ifdef __APPLE__
++   if (!(bo->flags & PAN_BO_SHARED) && bo->dev->xnu_idle_seq &&
++       bo->xnu_seq <= p_atomic_read(&bo->dev->xnu_done_seq)) {
++      bo->gpu_access = 0;
++      return true;
++   }
++#endif
++
+    if (pan_kmod_bo_wait(bo->kmod_bo, timeout_ns, !wait_readers)) {
+       /* Set gpu_access to 0 so that the next call to bo_wait()
+        * doesn't have to call the WAIT_BO ioctl.
+        */
+       bo->gpu_access = 0;
++#ifdef __APPLE__
++      if (wait_readers && bo->xnu_seq)
++         panfrost_xnu_seq_done(bo->dev, bo->xnu_seq);
++#endif
+       return true;
+    }
+ 
+    return false;
+ }
+ 
++#ifdef __APPLE__
++void
++panfrost_xnu_seq_done(struct panfrost_device *dev, uint64_t seq)
++{
++   uint64_t cur = p_atomic_read(&dev->xnu_done_seq);
++   while (cur < seq) {
++      uint64_t prev = p_atomic_cmpxchg(&dev->xnu_done_seq, cur, seq);
++      if (prev == cur)
++         break;
++      cur = prev;
++   }
++}
++#endif
++
+ /* Helper to calculate the bucket index of a BO */
+ 
+ static unsigned
+--- a/src/gallium/drivers/panfrost/pan_bo.h
++++ b/src/gallium/drivers/panfrost/pan_bo.h
+@@ -106,6 +106,11 @@ struct panfrost_bo {
+     */
+    uint32_t gpu_access;
+ 
++#ifdef __APPLE__
++   /* Number of the last submit that listed this BO (pan_device.h). */
++   uint64_t xnu_seq;
++#endif
++
+    /* Human readable description of the BO for debugging. */
+    const char *label;
+ };
+@@ -129,6 +134,9 @@ panfrost_bo_from_kmod_bo(struct panfrost_device *dev,
+ 
+ bool panfrost_bo_wait(struct panfrost_bo *bo, int64_t timeout_ns,
+                       bool wait_readers);
++#ifdef __APPLE__
++void panfrost_xnu_seq_done(struct panfrost_device *dev, uint64_t seq);
++#endif
+ void panfrost_bo_reference(struct panfrost_bo *bo);
+ void panfrost_bo_unreference(struct panfrost_bo *bo);
+ struct panfrost_bo *panfrost_bo_create(struct panfrost_device *dev, size_t size,
+--- a/src/gallium/drivers/panfrost/pan_context.h
++++ b/src/gallium/drivers/panfrost/pan_context.h
+@@ -134,6 +134,10 @@ struct panfrost_context {
+    /* Sync obj used to keep track of in-flight jobs. */
+    uint32_t syncobj;
+ 
++#ifdef __APPLE__
++   uint64_t xnu_last_seq;
++#endif
++
+    /* Set of 32 batches. When the set is full, the LRU entry (the batch
+     * with the smallest seqnum) is flushed to free a slot.
+     */
+--- a/src/gallium/drivers/panfrost/pan_device.c
++++ b/src/gallium/drivers/panfrost/pan_device.c
+@@ -122,6 +122,10 @@ panfrost_open_device(void *memctx, int fd, struct panfrost_device *dev)
+ 
+    pthread_mutex_init(&dev->tiler_heap_lock, NULL);
+    pthread_mutex_init(&dev->submit_lock, NULL);
++#ifdef __APPLE__
++   pthread_mutex_init(&dev->xnu_seq_lock, NULL);
++   dev->xnu_idle_seq = !getenv("HAKIOS_NO_IDLE_SEQ");
++#endif
+ 
+    /* Done once on init */
+    dev->sample_positions = panfrost_bo_create(
+--- a/src/gallium/drivers/panfrost/pan_device.h
++++ b/src/gallium/drivers/panfrost/pan_device.h
+@@ -169,6 +169,13 @@ struct panfrost_device {
+     */
+    pthread_mutex_t submit_lock;
+ 
++#ifdef __APPLE__
++   bool xnu_idle_seq;
++   pthread_mutex_t xnu_seq_lock;
++   uint64_t xnu_submit_seq;
++   uint64_t xnu_done_seq;
++#endif
++
+    /* Sample positions are preloaded into a write-once constant buffer,
+     * such that they can be referenced fore free later. Needed
+     * unconditionally on Bifrost, and useful for sharing with Midgard */
+--- a/src/gallium/drivers/panfrost/pan_fence.c
++++ b/src/gallium/drivers/panfrost/pan_fence.c
+@@ -39,7 +39,11 @@ panfrost_fence_reference(struct pipe_screen *pscreen,
+    struct pipe_fence_handle *old = *ptr;
+ 
+    if (pipe_reference(&old->reference, &fence->reference)) {
++#ifdef __APPLE__
++      drmSyncobjReleaseXNU(panfrost_device_fd(dev), old->syncobj);
++#else
+       drmSyncobjDestroy(panfrost_device_fd(dev), old->syncobj);
++#endif
+       free(old);
+    }
+ 
+@@ -63,6 +67,10 @@ panfrost_fence_finish(struct pipe_screen *pscreen, struct pipe_context *ctx,
+                         abs_timeout, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
+ 
+    fence->signaled = (ret >= 0);
++#ifdef __APPLE__
++   if (fence->signaled && fence->xnu_seq)
++      panfrost_xnu_seq_done(dev, fence->xnu_seq);
++#endif
+    return fence->signaled;
+ }
+ 
+@@ -119,6 +127,23 @@ panfrost_fence_create(struct panfrost_context *ctx)
+    struct panfrost_device *dev = pan_device(ctx->base.screen);
+    int fd = -1, ret;
+ 
++#ifdef __APPLE__
++   {
++      struct pipe_fence_handle *xf = calloc(1, sizeof(*xf));
++      if (!xf)
++         return NULL;
++      if (drmSyncobjSnapshotXNU(panfrost_device_fd(dev), ctx->syncobj,
++                                &xf->syncobj)) {
++         mesa_loge("syncobj snapshot failed\n");
++         free(xf);
++         return NULL;
++      }
++      pipe_reference_init(&xf->reference, 1);
++      xf->xnu_seq = ctx->xnu_last_seq;
++      return xf;
++   }
++#endif
++
+    /* Snapshot the last rendering out fence. We'd rather have another
+     * syncobj instead of a sync file, but this is all we get.
+     * (HandleToFD/FDToHandle just gives you another syncobj ID for the
+--- a/src/gallium/drivers/panfrost/pan_fence.h
++++ b/src/gallium/drivers/panfrost/pan_fence.h
+@@ -30,6 +30,9 @@ struct pipe_fence_handle {
+    struct pipe_reference reference;
+    uint32_t syncobj;
+    bool signaled;
++#ifdef __APPLE__
++   uint64_t xnu_seq;
++#endif
+ };
+ 
+ void panfrost_fence_reference(struct pipe_screen *pscreen,
+--- a/src/gallium/drivers/panfrost/pan_jm.c
++++ b/src/gallium/drivers/panfrost/pan_jm.c
+@@ -164,10 +164,20 @@ jm_submit_jc(struct panfrost_batch *batch, uint64_t first_job_desc,
+       panfrost_bo_handle(dev->sample_positions);
+ 
+    submit.bo_handles = (uint64_t)(uintptr_t)bo_handles;
++#ifdef __APPLE__
++   pthread_mutex_lock(&dev->xnu_seq_lock);
++   uint64_t seq = ++dev->xnu_submit_seq;
++   for (unsigned i = 0; i < submit.bo_handle_count; i++)
++      pan_lookup_bo(dev, bo_handles[i])->xnu_seq = seq;
++   ctx->xnu_last_seq = seq;
++#endif
+    if (ctx->is_noop)
+       ret = 0;
+    else
+       ret = drmIoctl(panfrost_device_fd(dev), DRM_IOCTL_PANFROST_SUBMIT, &submit);
++#ifdef __APPLE__
++   pthread_mutex_unlock(&dev->xnu_seq_lock);
++#endif
+    free(bo_handles);
+ 
+    if (ret)
