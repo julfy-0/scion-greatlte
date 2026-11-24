@@ -90,11 +90,11 @@ flowchart LR
 ## 7. Userland Overlay (`/redwood`), Services & Open Items
 
 ### `/redwood` (`userland/root.apfs`) & `init.c`
-- `init` mounts `root.apfs` (`/redwood`), bind-mounts `/redwood/LaunchDaemons` over `/System/Library/LaunchDaemons`, populates `kern.exec_inject` from `/redwood/etc/inject.conf` (`libhakios.dylib`, `libhakios.sb.dylib`, `libhakios.media.dylib`, `libhakios.app.dylib`, `libhakios.tweaks.dylib`, `libhakios.bluetool.dylib`, `libhakios.bluetoothd.dylib`, `libhakios-eagl.dylib`), and manages persistent `MobileGestalt` cache invalidation via `/private/var/db/.hakios-*-mg` markers.
+- `init` mounts `root.apfs` (`/redwood`), bind-mounts `/redwood/LaunchDaemons` over `/System/Library/LaunchDaemons`, populates `kern.exec_inject` from `/redwood/etc/inject.conf` (`exec_inject_conf[2048]` in `xnu/hakios.patch`; `libhakios.dylib` injects into `backboardd`, `containermanagerd`, `containermanagerd_system`, `fileproviderd`, plus `libhakios.sb.dylib`, `libhakios.media.dylib`, `libhakios.app.dylib`, `libhakios.tweaks.dylib`, `libhakios.bluetool.dylib`, `libhakios.bluetoothd.dylib`, `libhakios-eagl.dylib`), and manages persistent `MobileGestalt` cache invalidation via `/private/var/db/.hakios-*-mg` markers.
+- `fileprovider_fixes()` (`inject.c`): hooks `FPDVolume` `-isEligibleForFPFS:` (returns `YES` for `/private/var`) and `-resolveRoleForVolume:` (maps `/private/var` to role `1`) so `fileproviderd` activates `com.apple.FileProvider.LocalStorage` ("On My iPhone") on the persistent HFSX `/private/var` volume.
 - `log_http` (`:8080`) exposes `/ls`, `/file`, `/ps`, `/xpc`, `/reg_app`, `/put`, and `/twrp`.
 
 ### Current Open Items
-1. **Files app (`LocalStorageFileProvider`):** `LocalStorageFileProvider` and the 4 `DocumentManagerUICore` `.appex` binaries are present on `ufs_SYSTEM` and registered in `LaunchServices` (`com.apple.FileProvider.LocalStorage`), but `FPProviderDomain setEnabled:YES` currently fails with `NSCocoaErrorDomain Code=4 ("The file doesn't exist.")` (and non-SpringBoard `RBSLaunchRequest` plugin spawns return `EPERM` `Launchd job spawn failed`).
-2. **Camera (`partial`):** `cam_s9=6/7` + `Camera.app` preview pipeline work, currently gated off in default boot-args while live preview pacing is refined.
-3. **Video (`mfc=5`):** Exynos 8895 MFC v11 (`0x13CE0000`) passes 6/6 H.264 decode tests, currently gated off in default boot-args to avoid Safari YouTube jitter.
-4. **Cellular:** Samsung Shannon 355 CP not started.
+1. **Camera (`partial`):** `cam_s9=6/7` + `Camera.app` preview pipeline work, currently gated off in default boot-args while live preview pacing is refined.
+2. **Video (`mfc=5`):** Exynos 8895 MFC v11 (`0x13CE0000`) passes 6/6 H.264 decode tests, currently gated off in default boot-args to avoid Safari YouTube jitter.
+3. **Cellular:** Samsung Shannon 355 CP not started.

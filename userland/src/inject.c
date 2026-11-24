@@ -43,6 +43,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mount.h>
 #include <sys/sysctl.h>
 #include <signal.h>
 #include <sys/ucontext.h>
@@ -1684,6 +1685,58 @@ container_manager_fixes(void)
 	say("hakios: container manager: no personas\n");
 }
 
+/* ---- fileproviderd -------------------------------------------------------------------------------- */
+
+static BOOL (*orig_fpd_is_eligible)(id self, SEL sel, const struct statfs *sfs);
+static unsigned int (*orig_fpd_resolve_role)(id self, SEL sel, const struct statfs *sfs);
+
+/* Treat our persistent HFSX /private/var volume as eligible for FileProvider / LocalStorage. */
+static BOOL
+fpd_is_eligible_for_fpfs(id self, SEL sel, const struct statfs *sfs)
+{
+	if (sfs != NULL && strcmp(sfs->f_mntonname, "/private/var") == 0) {
+		return YES;
+	}
+	return orig_fpd_is_eligible ? orig_fpd_is_eligible(self, sel, sfs) : NO;
+}
+
+/* Map /private/var to role 1 (user/home volume) when FPDVolume cannot resolve its APFS role. */
+static unsigned int
+fpd_resolve_role_for_volume(id self, SEL sel, const struct statfs *sfs)
+{
+	unsigned int r = orig_fpd_resolve_role ? orig_fpd_resolve_role(self, sel, sfs) : 0;
+	if (r == 0 && sfs != NULL && strcmp(sfs->f_mntonname, "/private/var") == 0) {
+		return 1;
+	}
+	return r;
+}
+
+static void
+fileprovider_fixes(void)
+{
+	Class cls = objc_getClass("FPDVolume");
+	if (cls == NULL) {
+		dlopen("/System/Library/PrivateFrameworks/FileProviderDaemon.framework/FileProviderDaemon", RTLD_LAZY);
+		cls = objc_getClass("FPDVolume");
+	}
+	if (cls == NULL) {
+		say("hakios: fileproviderd: FPDVolume class not found\n");
+		return;
+	}
+	Method m_elig = class_getInstanceMethod(cls, sel_registerName("isEligibleForFPFS:"));
+	Method m_role = class_getInstanceMethod(cls, sel_registerName("resolveRoleForVolume:"));
+	if (m_elig != NULL) {
+		orig_fpd_is_eligible = (BOOL (*)(id, SEL, const struct statfs *))method_getImplementation(m_elig);
+		method_setImplementation(m_elig, (IMP)fpd_is_eligible_for_fpfs);
+	}
+	if (m_role != NULL) {
+		orig_fpd_resolve_role = (unsigned int (*)(id, SEL, const struct statfs *))method_getImplementation(m_role);
+		method_setImplementation(m_role, (IMP)fpd_resolve_role_for_volume);
+	}
+	say("hakios: fileproviderd: FPDVolume hooks installed (elig=%p role=%p)\n",
+	    orig_fpd_is_eligible, orig_fpd_resolve_role);
+}
+
 /* ---------------------------------------------------------------------------------------------- */
 
 /*
@@ -1813,5 +1866,7 @@ hakios_init(void)
 		sensors_start();
 	} else if (strncmp(name, "containermanagerd", 17) == 0) {
 		container_manager_fixes();
+	} else if (strcmp(name, "fileproviderd") == 0) {
+		fileprovider_fixes();
 	}
 }

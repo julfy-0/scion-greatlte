@@ -16,7 +16,7 @@ iOS 16.5 (`20F66`, Darwin 22.5 / `xnu-8796.121.2`) running on the **Samsung Gala
 | GPU (Mali-G71 MP20 @ `546 MHz`, Panfrost OpenGL ES + Metal/AIR) | **works** | `hakios.mali.c`, `tools/mesa/`, `userland/src/eagl.c`, `HakiosMetal.bundle` |
 | Touch (`sec_ts` + I2C/power-wake recovery) & S Pen (`Wacom W9018`) | **works** | `hakios.s6sy761.c`, `hakios.w9018.c`, `hakios.exynos_hsi2c.c` |
 | GPIO Keys & Warm TWRP Reset (`pmsg-ramoops-0`) | **works** | `hakios.exynos_keys.c`, `loader_return.c` (`esslog=2`) |
-| Persistent `/private/var` (51.8 GiB HFSX on `USERDATA`) & `ufs_SYSTEM` | **works** | `hakios.ufs.c`, `sysimage/select-system.py` |
+| Persistent `/private/var` (`51.8 GiB` HFSX on `USERDATA`), `ufs_SYSTEM`, & Files (`On My iPhone`) | **works** | `hakios.ufs.c`, `select-system.py`, `inject.c` (`fileprovider_fixes`) |
 | Wi-Fi (`BCM4361 B0` PCIe + `brcmfmac`) & Bluetooth (A2DP / AVRCP) | **works** | `hakios.exynos_pcie.c`, `hakios.brcmfmac.c`, `hakios.bcm4361_bt.c` |
 | Audio (`ABOX` + `MAX98506` + `CS47L93` + mic + 3.5 mm + AirPlay) | **works** | `hakios.exynos_abox.c`, `hakios.max98506.c`, `hakios.cs47l93.c` |
 | Battery & Fast Charging (`MAX77865` FG + 7.5–10 W charger) | **works** | `hakios.max77705.c` (`max77705=1 max77705_chg=1`) |
