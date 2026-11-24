@@ -41,6 +41,26 @@ static void ensure_device_name(void) {
 int main(int argc, char **argv) {
 	@autoreleasepool {
 		ensure_device_name();
+		Class wsCls = objc_getClass("LSApplicationWorkspace");
+		if (!wsCls) {
+			printf("reg_app: no LSApplicationWorkspace\n");
+			return 1;
+		}
+		id ws = ((id (*)(id, SEL))objc_msgSend)((id)wsCls, sel_registerName("defaultWorkspace"));
+		if (!ws) {
+			printf("reg_app: defaultWorkspace nil\n");
+			return 1;
+		}
+		if (argc > 2 && strcmp(argv[1], "-u") == 0) {
+			SEL unregApp = sel_registerName("unregisterApplication:");
+			BOOL ok = NO;
+			if ([ws respondsToSelector:unregApp]) {
+				ok = ((BOOL (*)(id, SEL, id))objc_msgSend)(ws, unregApp,
+				    [NSURL fileURLWithPath:[NSString stringWithUTF8String:argv[2]]]);
+			}
+			printf("reg_app: unregisterApplication(%s) -> %d\n", argv[2], (int)ok);
+			return ok ? 0 : 1;
+		}
 		const char *path = argc > 1 ? argv[1] : "/private/var/Applications/HakiosControl.app";
 		NSString *nsPath = [NSString stringWithUTF8String:path];
 		NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[nsPath stringByAppendingPathComponent:@"Info.plist"]];
@@ -52,16 +72,6 @@ int main(int argc, char **argv) {
 			chmod([[nsPath stringByAppendingPathComponent:execName] UTF8String], 0755);
 		}
 		BOOL isSys = (argc <= 1 || [nsBid hasPrefix:@"com.hakios."] || (argc > 3 && strcmp(argv[3], "System") == 0));
-		Class wsCls = objc_getClass("LSApplicationWorkspace");
-		if (!wsCls) {
-			printf("reg_app: no LSApplicationWorkspace\n");
-			return 1;
-		}
-		id ws = ((id (*)(id, SEL))objc_msgSend)((id)wsCls, sel_registerName("defaultWorkspace"));
-		if (!ws) {
-			printf("reg_app: defaultWorkspace nil\n");
-			return 1;
-		}
 		NSMutableDictionary *dict = [@{
 			@"CFBundleIdentifier": nsBid,
 			@"Path": nsPath,

@@ -229,6 +229,51 @@ sb_fps_hooks(void)
 	    original_fluid_set_range ? "yes" : "NO", original_animation_set_range ? "yes" : "NO");
 }
 
+/*
+ * Stock FrontBoardServices evaluates MISValidateSignature inside SpringBoard when launching User
+ * apps via FBSSignatureValidationService, blocking unsigned/local installs (0xe800801c) even when
+ * AMFI code signing is disabled. Mark installed bundles trusted so SpringBoard launches them.
+ */
+#define FBS_APP_TRUST_STATE_TRUSTED 8UL
+
+static unsigned long
+fbs_trust_state_for_app(__unused id self, __unused SEL cmd, __unused id app)
+{
+	return FBS_APP_TRUST_STATE_TRUSTED;
+}
+
+static unsigned long
+fbs_unauthoritative_trust_state(__unused id self, __unused SEL cmd)
+{
+	return FBS_APP_TRUST_STATE_TRUSTED;
+}
+
+static void
+app_trust_hooks(void)
+{
+	static const struct {
+		const char *cls, *sel;
+		uintptr_t addr;
+		IMP rep;
+	} hooks[] = {
+		{ "FBSApplicationTrustFacade", "trustStateForApplication:", 0x19b945114UL, (IMP)fbs_trust_state_for_app },
+		{ "FBSSignatureValidationService", "trustStateForApplication:", 0x19b90b524UL, (IMP)fbs_trust_state_for_app },
+		{ "FBSLegacySignatureValidationService", "trustStateForApplication:", 0x19b942b34UL, (IMP)fbs_trust_state_for_app },
+		{ "FBSApplicationInfo", "unauthoritativeTrustState", 0x19b903d04UL, (IMP)fbs_unauthoritative_trust_state },
+		{ "FBSApplicationInfo", "isSignatureVersionSupported", 0x19b90f418UL, (IMP)torch_yes },
+	};
+	const char *res[5];
+
+	if (objc_getClass("FBSApplicationTrustFacade") == nil) {
+		dlopen("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices", RTLD_LAZY);
+	}
+	for (unsigned i = 0; i < 5; i++) {
+		res[i] = replace_method(hooks[i].cls, hooks[i].sel, hooks[i].addr, hooks[i].rep) ? "ok" : "NO";
+	}
+	say("hakios: SpringBoard: app trust hooks: facade=%s sigsvc=%s legacy=%s unauth=%s sigver=%s\n",
+	    res[0], res[1], res[2], res[3], res[4]);
+}
+
 extern const void *_dyld_get_shared_cache_range(size_t *length);
 
 #define CACHE_BASE 0x180000000UL                /* where the cache was built to be, before the slide */
@@ -3357,6 +3402,16 @@ phone_layout(const char *name)
 	    original_screen_size_category != NULL ? "too" : "NOT");
 }
 
+static unsigned long (*original_supported_type_classic_none)(id self, SEL selector);
+
+static unsigned long
+supported_type_classic_none(id self, SEL selector)
+{
+	unsigned long r = original_supported_type_classic_none(self, selector);
+
+	return r == 0 ? 0x40UL : r;
+}
+
 /* After `slide`, and after status_bar_provider(), which measures the framebuffer. */
 static void
 home_screen_layout(void)
@@ -3402,6 +3457,13 @@ home_screen_layout(void)
 	original_keypad_offset = (double (*)(id, SEL, bool))replace_method_of_kind('+', "SBFLockScreenMetrics",
 	    "pinNumberPadBaseOffsetFromTopOfScreen:", 0x18e64f118UL, (IMP)keypad_offset);
 	say("hakios: SpringBoard: passcode keypad %s\n", original_keypad_offset != NULL ? "moved up 41 points" : "left alone");
+	{
+		IMP bypass = replace_method("SBApplication", "_bypassesClassicMode", 0x1c4aa8de8UL, (IMP)torch_yes);
+		original_supported_type_classic_none = (unsigned long (*)(id, SEL))replace_method("SBApplication",
+		    "_supportedTypeForClassicModeNone", 0x1c4aa85a0UL, (IMP)supported_type_classic_none);
+		say("hakios: SpringBoard: classic mode on 1125 x 2313: bypass=%s supportedType=%s\n",
+		    bypass != NULL ? "ok" : "NO", original_supported_type_classic_none != NULL ? "ok" : "NO");
+	}
 }
 
 __attribute__((constructor))
@@ -3537,6 +3599,7 @@ hakios_springboard_init(void)
 	}
 	cellular_hook();
 	sb_fps_hooks();
+	app_trust_hooks();
 	{
 		struct stat st;
 

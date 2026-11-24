@@ -12,11 +12,12 @@ iOS 16.5 (`20F66`, Darwin 22.5 / `xnu-8796.121.2`) running on the **Samsung Gala
 | Area | State | Details / Key Files |
 |---|---|---|
 | Boot, 8 cores (`4× A53 + 4× M2`), ACPM DVFS, `cpufreq_gov=1` | **works** | `devices/greatlte/shim/`, `hakios.exynos_acpm.c`, `hakios.exynos_cpufreq.c` |
-| Display (`1440×2960` S6E3HA6, DECON `G0` flip, AOR brightness, sleep/wake) | **works** | `hakios.s6e3ha8.c`, `hakios.exynos_dpu.c`, `fb_flip=1 fb_rt=1 ca_vbl=1` |
+| Display (`1440×2960` S6E3HA6, DECON `G0` flip, AOR brightness, sleep/wake, `1125×2313` full-screen user apps) | **works** | `hakios.s6e3ha8.c`, `hakios.exynos_dpu.c`, `inject_sb.c`, `fb_flip=1 fb_rt=1 ca_vbl=1` |
 | GPU (Mali-G71 MP20 @ `546 MHz`, Panfrost OpenGL ES + Metal/AIR) | **works** | `hakios.mali.c`, `tools/mesa/`, `userland/src/eagl.c`, `HakiosMetal.bundle` |
 | Touch (`sec_ts` + I2C/power-wake recovery) & S Pen (`Wacom W9018`) | **works** | `hakios.s6sy761.c`, `hakios.w9018.c`, `hakios.exynos_hsi2c.c` |
 | GPIO Keys & Warm TWRP Reset (`pmsg-ramoops-0`) | **works** | `hakios.exynos_keys.c`, `loader_return.c` (`esslog=2`) |
 | Persistent `/private/var` (`51.8 GiB` HFSX on `USERDATA`), `ufs_SYSTEM`, & Files (`On My iPhone`) | **works** | `hakios.ufs.c`, `select-system.py`, `inject.c` (`fileprovider_fixes`), `xnu/hfs/hfs.patch` (`hfs_vnop_ioctl`) |
+| Userland, Filza/`installd` IPA Sideloading, SpringBoard Trust & `log_http` (`:8080`) | **works** | `inject_tweaks.c` (`installd_fixes`), `inject_sb.c` (`app_trust_hooks`), `log_http.c`, `reg_app.m` |
 | Wi-Fi (`BCM4361 B0` PCIe + `brcmfmac`) & Bluetooth (A2DP / AVRCP) | **works** | `hakios.exynos_pcie.c`, `hakios.brcmfmac.c`, `hakios.bcm4361_bt.c` |
 | Audio (`ABOX` + `MAX98506` + `CS47L93` + mic + 3.5 mm + AirPlay) | **works** | `hakios.exynos_abox.c`, `hakios.max98506.c`, `hakios.cs47l93.c` |
 | Battery & Fast Charging (`MAX77865` FG + 7.5–10 W charger) | **works** | `hakios.max77705.c` (`max77705=1 max77705_chg=1`) |

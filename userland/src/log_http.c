@@ -81,6 +81,164 @@ done:
 	close(fd);
 }
 
+static int run_cmd(const char *exe, char *const argv[], int *status_out) {
+	extern char **environ;
+	pid_t pid = -1;
+	int st = -1;
+	int rc = posix_spawn(&pid, exe, NULL, NULL, argv, environ);
+	if (rc == 0 && pid > 0) {
+		waitpid(pid, &st, 0);
+	}
+	if (status_out) {
+		*status_out = WIFEXITED(st) ? WEXITSTATUS(st) : st;
+	}
+	return rc;
+}
+
+static int rm_rf(const char *path) {
+	struct stat st;
+	if (lstat(path, &st) != 0) {
+		return -1;
+	}
+	if (S_ISDIR(st.st_mode)) {
+		DIR *d = opendir(path);
+		if (!d) {
+			return -1;
+		}
+		int rc = 0, saved_errno = 0;
+		struct dirent *de;
+		while ((de = readdir(d)) != NULL) {
+			if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) {
+				continue;
+			}
+			size_t len = strlen(path) + 1 + strlen(de->d_name) + 1;
+			char *sub = malloc(len);
+			if (!sub) {
+				saved_errno = ENOMEM;
+				rc = -1;
+				break;
+			}
+			snprintf(sub, len, "%s/%s", path, de->d_name);
+			if (rm_rf(sub) != 0) {
+				saved_errno = errno;
+				rc = -1;
+			}
+			free(sub);
+			if (rc != 0) {
+				break;
+			}
+		}
+		closedir(d);
+		if (rc != 0) {
+			errno = saved_errno;
+			return -1;
+		}
+		return rmdir(path);
+	}
+	return unlink(path);
+}
+
+static int valid_var_subpath(const char *path) {
+	static const char prefix[] = "/private/var/";
+	const size_t plen = sizeof(prefix) - 1;
+	if (!path || strncmp(path, prefix, plen) != 0) {
+		return 0;
+	}
+	const char *rest = path + plen;
+	if (*rest == '\0' || *rest == '/') {
+		return 0;
+	}
+	const char *slash = strchr(rest, '/');
+	if (!slash || slash[1] == '\0' || strstr(path, "//") != NULL) {
+		return 0;
+	}
+	for (const char *p = rest; *p; ) {
+		const char *next = strchr(p, '/');
+		size_t clen = next ? (size_t)(next - p) : strlen(p);
+		if ((clen == 1 && p[0] == '.') || (clen == 2 && p[0] == '.' && p[1] == '.')) {
+			return 0;
+		}
+		if (!next) {
+			break;
+		}
+		p = next + 1;
+	}
+	return 1;
+}
+
+static void handle_install_ipa(int c, const char *ipa) {
+	struct stat st;
+	if (!valid_var_subpath(ipa)) {
+		send_str(c, "400 Bad Request", "text/plain", "invalid ipa path\n", 17);
+		return;
+	}
+	if (stat(ipa, &st) != 0 || !S_ISREG(st.st_mode)) {
+		send_str(c, "404 Not Found", "text/plain", "ipa not found\n", 14);
+		return;
+	}
+	char stage[] = "/private/var/tmp/ipa_stage.XXXXXX";
+	if (!mkdtemp(stage)) {
+		char msg[256];
+		int ml = snprintf(msg, sizeof(msg), "mkdtemp failed: %s\n", strerror(errno));
+		send_str(c, "500 Error", "text/plain", msg, (size_t)ml);
+		return;
+	}
+	char *uz_argv[] = { "/var/jb/usr/bin/unzip", "-oq", (char *)(uintptr_t)ipa, "-d", stage, NULL };
+	int uz_st = -1;
+	int uz_rc = run_cmd("/var/jb/usr/bin/unzip", uz_argv, &uz_st);
+	if (uz_rc != 0 || uz_st != 0) {
+		char msg[256];
+		int ml = snprintf(msg, sizeof(msg), "unzip failed: spawn=%d status=%d\n", uz_rc, uz_st);
+		rm_rf(stage);
+		send_str(c, "500 Error", "text/plain", msg, (size_t)ml);
+		return;
+	}
+	char payload_dir[128];
+	snprintf(payload_dir, sizeof(payload_dir), "%s/Payload", stage);
+	DIR *pd = opendir(payload_dir);
+	char app_name[512] = "";
+	if (pd) {
+		struct dirent *de;
+		while ((de = readdir(pd)) != NULL) {
+			size_t dl = strlen(de->d_name);
+			if (dl > 4 && de->d_name[0] != '.' && strcmp(de->d_name + dl - 4, ".app") == 0) {
+				snprintf(app_name, sizeof(app_name), "%s", de->d_name);
+				break;
+			}
+		}
+		closedir(pd);
+	}
+	if (!app_name[0]) {
+		rm_rf(stage);
+		send_str(c, "500 Error", "text/plain", "no Payload/*.app in ipa\n", 24);
+		return;
+	}
+	char src[1024], dst[1024];
+	snprintf(src, sizeof(src), "%s/%s", payload_dir, app_name);
+	snprintf(dst, sizeof(dst), "/private/var/Applications/%s", app_name);
+	mkdir("/private/var/Applications", 0755);
+	if (lstat(dst, &st) == 0) {
+		char *uargv[] = { "/redwood/bin/reg_app", "-u", dst, NULL };
+		int ust = -1;
+		run_cmd("/redwood/bin/reg_app", uargv, &ust);
+		rm_rf(dst);
+	}
+	if (rename(src, dst) != 0) {
+		char msg[2300];
+		int ml = snprintf(msg, sizeof(msg), "rename(%s -> %s): %s\n", src, dst, strerror(errno));
+		rm_rf(stage);
+		send_str(c, "500 Error", "text/plain", msg, (size_t)ml);
+		return;
+	}
+	char *rargv[] = { "/redwood/bin/reg_app", dst, NULL };
+	int reg_st = -1;
+	int reg_rc = run_cmd("/redwood/bin/reg_app", rargv, &reg_st);
+	rm_rf(stage);
+	char msg[1280];
+	int ml = snprintf(msg, sizeof(msg), "installed %s (reg_app=%d)\n", dst, reg_rc == 0 ? reg_st : -1);
+	send_str(c, (reg_rc == 0 && reg_st == 0) ? "200 OK" : "500 Error", "text/plain", msg, (size_t)ml);
+}
+
 static void *serve(void *arg) {
 	int c = (int)(intptr_t)arg;
 	char req[8192];
@@ -115,6 +273,10 @@ static void *serve(void *arg) {
 		    "  /ls?dir=/private/var/tmp\n"
 		    "  /file?path=/private/var/preferences/SystemConfiguration/preferences.plist\n"
 		    "  /ps\n"
+		    "  /reg_app?path=/private/var/Applications/App.app\n"
+		    "  /unreg_app?path=/private/var/Applications/App.app\n"
+		    "  /rm?path=/private/var/Applications/App.app\n"
+		    "  /install_ipa?ipa=/private/var/tmp/app.ipa\n"
 		    "  /twrp\n";
 		send_str(c, "200 OK", "text/plain", idx, sizeof(idx) - 1);
 	} else if (strcmp(target, "/bt.log") == 0) {
@@ -341,21 +503,40 @@ static void *serve(void *arg) {
 			send_str(c, "500 Error", "text/plain", "sysctl proc failed\n", 19);
 		}
 		free(kp);
-	} else if (strncmp(target, "/reg_app?path=", 14) == 0) {
-		unescape(target + 14);
-		const char *path = target + 14;
-		extern char **environ;
-		char *argv[] = { "/redwood/bin/reg_app", (char *)(uintptr_t)path, NULL };
-		pid_t pid = -1;
-		int st = -1, rc = posix_spawn(&pid, "/redwood/bin/reg_app", NULL, NULL, argv, environ);
-		if (rc == 0 && pid > 0) {
-			waitpid(pid, &st, 0);
+	} else if (strncmp(target, "/reg_app?path=", 14) == 0 || strncmp(target, "/unreg_app?path=", 16) == 0) {
+		int unreg = (target[1] == 'u');
+		const char *path = target + (unreg ? 16 : 14);
+		unescape((char *)(uintptr_t)path);
+		char *argv_reg[] = { "/redwood/bin/reg_app", (char *)(uintptr_t)path, NULL };
+		char *argv_unreg[] = { "/redwood/bin/reg_app", "-u", (char *)(uintptr_t)path, NULL };
+		int st = -1;
+		int rc = run_cmd("/redwood/bin/reg_app", unreg ? argv_unreg : argv_reg, &st);
+		char msg[2300];
+		int ml = snprintf(msg, sizeof(msg), "%s(%s): spawn=%d status=%d\n",
+		    unreg ? "unreg_app" : "reg_app", path, rc, st);
+		send_str(c, (rc == 0 && st == 0) ? "200 OK" : "500 Error", "text/plain", msg, (size_t)ml);
+	} else if (strncmp(target, "/rm?path=", 9) == 0) {
+		unescape(target + 9);
+		char clean[2048];
+		snprintf(clean, sizeof(clean), "%s", target + 9);
+		size_t clen = strlen(clean);
+		while (clen > 1 && clean[clen - 1] == '/') {
+			clean[--clen] = '\0';
 		}
-		char msg[256];
-		int ml = snprintf(msg, sizeof(msg), "reg_app(%s): spawn=%d status=%d\n", path, rc,
-		    WIFEXITED(st) ? WEXITSTATUS(st) : st);
-		send_str(c, (rc == 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0) ? "200 OK" : "500 Error",
-		    "text/plain", msg, (size_t)ml);
+		if (!valid_var_subpath(clean)) {
+			send_str(c, "400 Bad Request", "text/plain", "invalid /private/var subpath\n", 29);
+		} else if (rm_rf(clean) == 0) {
+			char msg[2300];
+			int ml = snprintf(msg, sizeof(msg), "removed %s\n", clean);
+			send_str(c, "200 OK", "text/plain", msg, (size_t)ml);
+		} else {
+			char msg[2300];
+			int ml = snprintf(msg, sizeof(msg), "rm(%s): %s\n", clean, strerror(errno));
+			send_str(c, "500 Error", "text/plain", msg, (size_t)ml);
+		}
+	} else if (strncmp(target, "/install_ipa?ipa=", 17) == 0) {
+		unescape(target + 17);
+		handle_install_ipa(c, target + 17);
 	} else if (strcmp(target, "/twrp") == 0) {
 		send_str(c, "200 OK", "text/plain", "Rebooting to TWRP...\n", 21);
 		close(c);

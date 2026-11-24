@@ -32,7 +32,7 @@ Operational guide for working on the Samsung Galaxy Note8 (`SM-N950FD`, `greatlt
   ```
 - **Live debugging:**
   - `\\.\COM12` (Win32 `CreateFileW`): `usb>` console (`help`, `stat`, `sensors`, `bl`, `sysctl`). Note `usb>` `sysctl` returns `EPERM` for sysctls lacking `CTLFLAG_KERN`.
-  - `http://192.168.0.103:8080`: `/xpc`, `/ls?dir=...`, `/twrp`.
+  - `http://192.168.0.103:8080`: `/xpc`, `/ls?dir=...`, `/file?path=...`, `/ps`, `/put?path=...`, `/rm?path=...`, `/reg_app?path=...`, `/unreg_app?path=...`, `/install_ipa?ipa=...`, `/twrp`.
   - `pmsg-ramoops-0` (`0x92004000`, `esslog=2`): preserved across warm PMU reset (`3s` Bixby + Vol Down) and pulled in TWRP via `pull-note8-log.ps1`.
 
 ## Exynos 8895 (`greatlte`) Hardware & iOS Gotchas
@@ -51,3 +51,6 @@ Operational guide for working on the Samsung Galaxy Note8 (`SM-N950FD`, `greatlt
   - Because `/private/var` (`var_hfs=ufs_USERDATA_data`) is persistent, new ADT hardware capabilities require unlinking `/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist` once (handled by marker files in `userland/src/init.c`).
 - **PMIC (`S2MPS17` over SPEEDY `0x15B50000`):** `devices/greatlte/shim/pmic.c` powers `LDO34`/`LDO35` (touch), `LDO36` (`0x61`, `VDD_MOTOR_3P3` haptic), and `LDO38` (`0x63`, `vdd_mcu_1p8` sensorhub).
 - **CPU/GPU DVFS & Thermal:** `ACPM8895` (`hakios.mali.c`) runs `cl0` at `1.69 GHz`, `cl1` at `1.794 GHz` (safe 4-core ceiling; `2.314 GHz` panics across 4 M2s), and `G3D` at `546 MHz` with `tmu=3` (`TMU_TOP @ 0x10080000`, `TMU_SUB @ 0x10084000`) per-domain throttling.
+- **IPA Sideloading, App Trust & `1125 x 2313` Full-Screen UI:**
+  - `userland/src/inject_tweaks.c` (`installd_fixes()`): injects into `installd` (`/redwood/etc/inject.conf`) so unsigned/ad-hoc IPAs pass `MICodeSigningVerifier` without `0xe800801c`.
+  - `userland/src/inject_sb.c` (`app_trust_hooks()` & `home_screen_layout()`): hooks `FrontBoardServices` (`FBSApplicationTrustFacade` / `FBSSignatureValidationService` / `FBSApplicationInfo`) so User apps under `/private/var/containers/Bundle/Application/` launch, and bypasses `SBApplication` Classic Mode (`_bypassesClassicMode`, `_supportedTypeForClassicModeNone`) on `1125 x 2313` (`375 x 771 pt`) so third-party apps render full-screen instead of 16:9 letterboxed.

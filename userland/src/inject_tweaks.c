@@ -27,6 +27,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
+#include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -262,6 +263,136 @@ load_the_tweaks(void)
 	}
 }
 
+/*
+ * Stock installd checks -[MICodeSigningVerifier performValidationWithError:] even when
+ * MIDaemonConfiguration reports codeSigningEnforcementIsDisabled == YES, rejecting bundles that
+ * lack _CodeSignature/CodeResources with 0xe800801c. When validation fails inside installd, synthesize
+ * an ad-hoc MICodeSigningInfo carrying application-identifier so local/Filza IPA installs proceed.
+ */
+extern void objc_storeStrong(id *location, id obj);
+extern void objc_release(id obj);
+
+static Ivar mi_signing_info_ivar;
+static BOOL (*orig_mi_perform_validation)(id self, SEL _cmd, id *error);
+static id (*orig_mi_bundle_sig_version)(id self, SEL _cmd, id *error);
+
+static BOOL
+my_mi_perform_validation(id self, SEL _cmd, id *error)
+{
+	id tmp_err = NULL;
+
+	if (orig_mi_perform_validation(self, _cmd, &tmp_err)) {
+		return YES;
+	}
+	Class info_cls = objc_getClass("MICodeSigningInfo");
+	if (info_cls == NULL || mi_signing_info_ivar == NULL) {
+		if (error != NULL) {
+			*error = tmp_err;
+		}
+		return NO;
+	}
+	id bundle = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("bundle"));
+	id ident = bundle != NULL ? ((id (*)(id, SEL))objc_msgSend)(bundle, sel_registerName("identifier")) : NULL;
+	if (ident == NULL) {
+		ident = (id)CFSTR("com.hakios.unsigned");
+	}
+	int32_t ver = 0x20400;
+	CFNumberRef sigver = CFNumberCreate(NULL, kCFNumberSInt32Type, &ver);
+	const void *ekeys[] = { CFSTR("application-identifier") };
+	const void *evals[] = { (const void *)ident };
+	CFDictionaryRef ents = CFDictionaryCreate(NULL, ekeys, evals, 1,
+	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	id info = ((id (*)(id, SEL))objc_msgSend)((id)info_cls, sel_registerName("alloc"));
+	SEL init_sel = sel_registerName(
+	    "initWithSignerIdentity:signerOrganization:codeInfoIdentifier:teamIdentifier:"
+	    "signatureVersion:entitlements:signerType:profileType:signingInfoSource:");
+	info = ((id (*)(id, SEL, id, id, id, id, id, id, uint64_t, uint64_t, uint64_t))objc_msgSend)(
+	    info, init_sel, (id)CFSTR("Ad Hoc"), NULL, ident, NULL,
+	    (id)sigver, (id)ents, 1ULL, 1ULL, 2ULL);
+	if (sigver != NULL) {
+		CFRelease(sigver);
+	}
+	if (ents != NULL) {
+		CFRelease(ents);
+	}
+	if (info != NULL) {
+		id *slot = (id *)((char *)self + ivar_getOffset(mi_signing_info_ivar));
+		char ident_buf[128] = "?";
+		objc_storeStrong(slot, info);
+		objc_release(info);
+		if (error != NULL) {
+			*error = NULL;
+		}
+		if (CFGetTypeID(ident) == CFStringGetTypeID()) {
+			CFStringGetCString((CFStringRef)ident, ident_buf, sizeof(ident_buf), kCFStringEncodingUTF8);
+		}
+		say("hakios: installd: accepted unsigned bundle %s\n", ident_buf);
+		return YES;
+	}
+	if (error != NULL) {
+		*error = tmp_err;
+	}
+	return NO;
+}
+
+static id
+my_mi_bundle_sig_version(id self, SEL _cmd, id *error)
+{
+	id tmp_err = NULL;
+	id res = orig_mi_bundle_sig_version(self, _cmd, &tmp_err);
+
+	if (res != NULL) {
+		return res;
+	}
+	Class num_cls = objc_getClass("NSNumber");
+	if (num_cls == NULL) {
+		if (error != NULL) {
+			*error = tmp_err;
+		}
+		return NULL;
+	}
+	if (error != NULL) {
+		*error = NULL;
+	}
+	return ((id (*)(id, SEL, uint32_t))objc_msgSend)((id)num_cls,
+	    sel_registerName("numberWithUnsignedInt:"), 0x20400u);
+}
+
+static void
+installd_fixes(void)
+{
+	const char *prog = getprogname();
+
+	if (prog == NULL || strcmp(prog, "installd") != 0) {
+		return;
+	}
+	Class verifier_cls = objc_getClass("MICodeSigningVerifier");
+	if (verifier_cls == NULL) {
+		dlopen("/System/Library/PrivateFrameworks/InstalledContentLibrary.framework/InstalledContentLibrary",
+		    RTLD_LAZY);
+		verifier_cls = objc_getClass("MICodeSigningVerifier");
+	}
+	Class bundle_cls = objc_getClass("MIExecutableBundle");
+	if (verifier_cls == NULL) {
+		say("hakios: installd: MICodeSigningVerifier not found\n");
+		return;
+	}
+	mi_signing_info_ivar = class_getInstanceVariable(verifier_cls, "_signingInfo");
+	Method m_val = class_getInstanceMethod(verifier_cls, sel_registerName("performValidationWithError:"));
+	if (m_val != NULL) {
+		orig_mi_perform_validation = (BOOL (*)(id, SEL, id *))method_getImplementation(m_val);
+		method_setImplementation(m_val, (IMP)my_mi_perform_validation);
+	}
+	Method m_sig = bundle_cls != NULL ?
+	    class_getInstanceMethod(bundle_cls, sel_registerName("bundleSignatureVersionWithError:")) : NULL;
+	if (m_sig != NULL) {
+		orig_mi_bundle_sig_version = (id (*)(id, SEL, id *))method_getImplementation(m_sig);
+		method_setImplementation(m_sig, (IMP)my_mi_bundle_sig_version);
+	}
+	say("hakios: installd: verifier=%p ivar=%p val=%p sigver=%p\n",
+	    verifier_cls, mi_signing_info_ivar, orig_mi_perform_validation, orig_mi_bundle_sig_version);
+}
+
 __attribute__((constructor))
 static void
 hakios_tweaks_init(void)
@@ -273,6 +404,7 @@ hakios_tweaks_init(void)
 	}
 	done = true;
 	load_the_tweaks();
+	installd_fixes();
 }
 
 /*
