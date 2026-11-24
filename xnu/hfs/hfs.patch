@@ -1,3 +1,24 @@
+--- a/bsd/hfs/hfs_fsctl.h
++++ b/bsd/hfs/hfs_fsctl.h
+@@ -385,6 +385,18 @@
+ #define APFSIOC_GET_NEAR_LOW_DISK _IOR('J', 18, u_int32_t)
+ #endif /* APFSIOC_GET_NEAR_LOW_DISK */
+ 
++#ifndef APFSIOC_SYNC_ROOT_GET_FLAG
++#define APFSIOC_SYNC_ROOT_GET_FLAG _IOR('J', 72, uint32_t)
++#endif
++
++#ifndef APFSIOC_SYNC_ROOT_SET_FLAG
++#define APFSIOC_SYNC_ROOT_SET_FLAG _IOW('J', 72, uint32_t)
++#endif
++
++#ifndef APFSIOC_GET_PARENT_SYNCROOT
++#define APFSIOC_GET_PARENT_SYNCROOT _IOR('J', 74, uint64_t)
++#endif
++
+ #endif /* __APPLE_API_UNSTABLE */
+ 
+ #endif /* ! _HFS_FSCTL_H_ */
 --- a/bsd/hfs/hfs_iokit.h
 +++ b/bsd/hfs/hfs_iokit.h
 @@ -30,7 +30,9 @@
@@ -27,6 +48,29 @@
  __END_DECLS
  
  #endif /* hfs_iokit_h */
+--- a/bsd/hfs/hfs_readwrite.c
++++ b/bsd/hfs/hfs_readwrite.c
+@@ -2684,6 +2684,20 @@
+ 		hfsmp->hfs_freespace_notify_nearwarninglimit = *(uint32_t *)ap->a_data;
+ 		break;
+ 
++	case APFSIOC_SYNC_ROOT_GET_FLAG:
++		*(uint32_t *)ap->a_data = 0;
++		break;
++
++	case APFSIOC_SYNC_ROOT_SET_FLAG:
++		if (*(uint32_t *)ap->a_data != 0) {
++			return ENOTSUP;
++		}
++		break;
++
++	case APFSIOC_GET_PARENT_SYNCROOT:
++		*(uint64_t *)ap->a_data = 0;
++		break;
++
+ 	case HFSIOC_GET_DESIRED_DISK:
+ 	    *(uint32_t*)ap->a_data = hfsmp->hfs_freespace_notify_desiredlevel;
+ 	    break;
 --- a/bsd/hfs/hfs_vfsops.c
 +++ b/bsd/hfs/hfs_vfsops.c
 @@ -2622,6 +2622,10 @@

@@ -91,7 +91,7 @@ flowchart LR
 
 ### `/redwood` (`userland/root.apfs`) & `init.c`
 - `init` mounts `root.apfs` (`/redwood`), bind-mounts `/redwood/LaunchDaemons` over `/System/Library/LaunchDaemons`, populates `kern.exec_inject` from `/redwood/etc/inject.conf` (`exec_inject_conf[2048]` in `xnu/hakios.patch`; `libhakios.dylib` injects into `backboardd`, `containermanagerd`, `containermanagerd_system`, `fileproviderd`, plus `libhakios.sb.dylib`, `libhakios.media.dylib`, `libhakios.app.dylib`, `libhakios.tweaks.dylib`, `libhakios.bluetool.dylib`, `libhakios.bluetoothd.dylib`, `libhakios-eagl.dylib`), and manages persistent `MobileGestalt` cache invalidation via `/private/var/db/.hakios-*-mg` markers.
-- `fileprovider_fixes()` (`inject.c`): hooks `FPDVolume` `-isEligibleForFPFS:` (returns `YES` for `/private/var`) and `-resolveRoleForVolume:` (maps `/private/var` to role `1`) so `fileproviderd` activates `com.apple.FileProvider.LocalStorage` ("On My iPhone") on the persistent HFSX `/private/var` volume.
+- `fileprovider_fixes()` (`inject.c`): hooks `FPDVolume` `-isEligibleForFPFS:` (returns `YES` for `/private/var`) and `-resolveRoleForVolume:` (maps `/private/var` to role `1`) so `fileproviderd` activates `com.apple.FileProvider.LocalStorage` ("On My iPhone") on the persistent HFSX `/private/var` volume; paired with `APFSIOC_SYNC_ROOT_GET_FLAG`, `APFSIOC_SYNC_ROOT_SET_FLAG`, and `APFSIOC_GET_PARENT_SYNCROOT` in `hfs_vnop_ioctl` (`xnu/hfs/hfs.patch`: `bsd/hfs/hfs_fsctl.h`, `bsd/hfs/hfs_readwrite.c`) so `FileProvider.framework`'s `_fpfs_fgetfileattrs` / `LocalStorageFileProvider` enumerates files cleanly on HFSX.
 - `log_http` (`:8080`) exposes `/ls`, `/file`, `/ps`, `/xpc`, `/reg_app`, `/put`, and `/twrp`.
 
 ### Current Open Items
