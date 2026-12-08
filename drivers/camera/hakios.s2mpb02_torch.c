@@ -83,6 +83,7 @@ say(const char *format, ...)
 static struct hakios_hsi2c bus = {
 	.name = "s2mpb02",
 	.regs_pa = 0x10920000,                  /* hsi2c@10920000: USI10 of PERIC1 */
+	.lock = NULL,                           /* set to the shared lock when cam_s9 is on */
 	.usi_mode_pa = 0x1081103C,              /* its mode word */
 	.cmu_pa = 0x10800000, .cmu_size = 0x4000,       /* CMU_PERIC1 */
 	.gates = { 0x2048, 0x20AC, 0x2114, 0x2118 }, .ngates = 4,
@@ -390,9 +391,11 @@ hakios_s2mpb02_torch_init(void)
 			flash_pin = 1;
 		}
 	}
+	/* The camera's PMIC driver describes the same controller. Both now take the HSI2C core's shared
+	 * lock, so the flashlight can run alongside cam_s9=N instead of refusing the bus. */
 	if (PE_parse_boot_argn("cam_s9", &camera, sizeof(camera)) && camera != 0) {
-		say("s2mpb02: not with cam_s9=%u: the camera's driver (hakios.exynos_camera.c) has this bus in this run\n", camera);
-		return;
+		bus.lock = hakios_hsi2c_shared_lock();
+		say("s2mpb02: sharing the S2MPB02 bus with cam_s9=%u (serialised transfers)\n", camera);
 	}
 	torch_lock = lck_mtx_alloc_init(lck_grp_alloc_init("s2mpb02", LCK_GRP_ATTR_NULL), LCK_ATTR_NULL);
 	if (kernel_thread_start(torch_thread, (void *)(uintptr_t)steps, &thread) == KERN_SUCCESS) {

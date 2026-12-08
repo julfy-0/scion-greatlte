@@ -1,12 +1,16 @@
 # Galaxy Note8 (`greatlte`, Exynos 8895) XNU / HakiOS Bring-Up — Full Documentation
 
 **Target Device:** Samsung Galaxy Note8 (`SM-N950FD`, `greatlte`, Exynos 8895, Mali-G71 MP20, 6 GiB RAM, `1440×2960` S6E3HA6 panel)  
-**Build Tree (WSL):** `~/scion-note8`  
-**Partial Mirror (Windows):** `C:\Users\Rafi Saputra\Downloads\note8\scion-kernel-note9\`  
-**Output Boot Image:** `C:\Users\Rafi Saputra\Downloads\note8\xnu-greatlte-ios.img` & `F:\note8\xnu-greatlte-ios.img`  
-**Reference Kernels:**
-- `F:\KryptonKernel-N950F-master.zip` (Samsung Note8 `N950F` Exynos 8895 BSP kernel + DTS)
-- `F:\android_kernel_samsung_universal8895-9.zip` (Exynos 8895 AOSP/LineageOS kernel + `exynos8895_acpm_dvfs.fw.ihex` + `acpm_dvfs.c`)
+**Build Tree (WSL):** a Linux checkout of this tree (`~/scion-note8` in the author's setup)  
+**Windows Mirror:** the same tree, copied or mounted  
+**Output Boot Image:** `<your Downloads>/note8/xnu-greatlte-ios.img`  
+**Reference Kernels (not in the tree):**
+- the Samsung Note8 `N950F` Exynos 8895 BSP kernel + DTS
+- the Exynos 8895 AOSP/LineageOS kernel (`exynos8895_acpm_dvfs.fw.ihex`, `acpm_dvfs.c`)
+
+> **State (29 November 2026):** this document is the bring-up log. The current device-verified state is
+> `HANDOVER.md`; `devices/greatlte/device.conf` is what `tools/hakios-device.py list` reports. Where this log
+> and those disagree (camera, VGF0, audio, sensors, USB), the newer files are right.
 
 ---
 
@@ -36,7 +40,7 @@
 - **`xnu-src/xnu-8796.121.2/osfmk/arm64/loader_return.c`**:
   - `esslog=2` writes kernel `printf`/`IOLog` + early loader log to Note8 TWRP's `pmsg-ramoops-0` (`0x92004000`, 16,372 bytes).
   - Warm PMU reset (`0x16480000`): `INFORM2=0x12345678`, `INFORM3=0x12345674`, `SWRESET=1` returns to TWRP with zero DRAM bit decay.
-- **Host PowerShell Automation (`C:\Users\Rafi Saputra\Downloads\note8\`):**
+- **Host PowerShell Automation (`docs/note8/`):**
   - `flash-note8.ps1`: pushes `xnu-greatlte-ios.img`, verifies `/tmp/boot.img` SHA-256, flashes `/dev/block/by-name/BOOT` (`/dev/block/sda7`), verifies block readback SHA-256, and runs `adb reboot`.
   - `pull-note8-log.ps1`: pulls `/sys/fs/pstore/pmsg-ramoops-0` from TWRP into `logs/pmsg-*.txt`.
   - `format-userdata-hfs.ps1`: formats Note8's 51.8 GB `USERDATA` (`13,259,387` × 4 KB blocks) as a case-sensitive journaled HFSX volume and verifies SHA-256 readback.
@@ -96,14 +100,8 @@
 make greatlte_defconfig
 make kernel
 
-# 4. Pack xnu-greatlte-ios.img
+# 4. Pack xnu-greatlte-ios.img (the .config supplies the boot arguments)
 ./devices/greatlte/mkimage.sh -q \
-  -b "/mnt/c/Users/Rafi Saputra/Downloads/note8/stock_note8_boot.img" \
-  -o xnu-greatlte-ios.img -k hakios-kernel -r userland/root.apfs \
-  s6sy761=2 spen=3 exynos_keys=2 ufs_native=4 ufs_native_soc=exynos8895 \
-  ufs_native_write=USERDATA ufs_write=1 system_apfs=ufs_SYSTEM var_hfs=ufs_USERDATA_data \
-  esslog=2 small_cores_after=0 mali=9 gpu=1 fb_flip=1 fb_rt=1 ca_vbl=1 \
-  panel=1 panel_blank=1 brightness_bridge=2 touch_blank=1 max77705=1 max77705_chg=1 \
-  wifi_pcie=6 wifi_pcie_ungate=1 wifi_pcie_coherent=1 wifi_vendor=0 \
-  brcmfmac=8 brcmfmac_tcm_idx=1 wifi=1 bt=7 bt_keep=1 bt_vendor=0 bt_hcd=bcm4361B0.hcd
+  -b "/path/to/stock_note8_boot.img" \
+  -o xnu-greatlte-ios.img -k hakios-kernel -r userland/root.apfs
 ```

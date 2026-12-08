@@ -113,24 +113,33 @@ extern void loader_return(void);
 extern void loader_exit_wanted(bool reset);
 extern void hakios_var_save_on_return(void);
 
+extern bool hakios_panel_asleep(void);
+
 static void
-keys_exit_check(uint32_t gpa0)
+keys_exit_check(uint32_t gpa0, uint32_t step_ms)
 {
-	static unsigned held_ticks;
-	static bool done;
+	static uint32_t held_ms;
+	static bool warned, done;
+	uint32_t need_ms = KEY_EXIT_TICKS * POLL_MS;
 	bool both = ((gpa0 >> 6) & 1) == 0 && ((gpa0 >> 4) & 1) == 0;      /* Bixby gpa0-6, volume-down gpa0-4 */
 
 	if (done) {
 		return;
 	}
-	held_ticks = both ? held_ticks + 1 : 0;
-	if (held_ticks == KEY_EXIT_TICKS / 3) {
+	if (both) {
+		held_ms += step_ms;
+	} else {
+		held_ms = 0;
+		warned = false;
+	}
+	if (!warned && held_ms >= need_ms / 3) {
+		warned = true;
 		say("exynos_keys: Bixby and volume-down held: two seconds more and back to the loader\n");
 	}
-	if (held_ticks >= KEY_EXIT_TICKS) {
+	if (held_ms >= need_ms) {
 		done = true;
 		say("\n--- exynos_keys: Bixby and volume-down held for %u ms: back to the loader (the log kept) ---\n",
-		    KEY_EXIT_TICKS * POLL_MS);
+		    need_ms);
 		hakios_var_save_on_return();
 		if (alive_pa == ALIVE_PA_8895) {
 			loader_exit_wanted(true);
@@ -140,11 +149,11 @@ keys_exit_check(uint32_t gpa0)
 }
 
 static void
-keys_poll(void)
+keys_poll(uint32_t step_ms)
 {
 	uint32_t gpa0 = rd(BANK_GPA0 + BANK_DAT), gpa2 = rd(BANK_GPA2 + BANK_DAT);
 
-	keys_exit_check(gpa0);
+	keys_exit_check(gpa0, step_ms);
 	for (unsigned i = 0; i < NKEYS; i++) {
 		struct key *k = &keys[i];
 		bool now = key_held(k, gpa0, gpa2);
@@ -205,13 +214,21 @@ keys_thread(__unused void *arg, __unused wait_result_t wr)
 		    k->last ? "reads as held: believed once it has been seen released" : "released");
 	}
 	say("exynos_keys: watching every %u ms: power is the side button, Bixby the home button\n", POLL_MS);
-	for (unsigned tick = 1;; tick++) {
-		keys_poll();
-		if (tick % MINUTE_TICKS == 0) {
-			say("exynos_keys: a minute: presses power %u, volume-up %u, volume-down %u, bixby %u\n",
-			    keys[0].presses, keys[1].presses, keys[2].presses, keys[3].presses);
+	uint32_t elapsed_ms = 0;
+	for (;;) {
+		bool asleep = hakios_panel_asleep();
+		uint32_t step_ms = asleep ? 50 : POLL_MS;
+
+		keys_poll(step_ms);
+		elapsed_ms += step_ms;
+		if (elapsed_ms >= 60000) {
+			elapsed_ms = 0;
+			if (!asleep) {
+				say("exynos_keys: a minute: presses power %u, volume-up %u, volume-down %u, bixby %u\n",
+				    keys[0].presses, keys[1].presses, keys[2].presses, keys[3].presses);
+			}
 		}
-		delay_for_interval(POLL_MS, NSEC_PER_MSEC);
+		delay_for_interval(step_ms, NSEC_PER_MSEC);
 	}
 }
 

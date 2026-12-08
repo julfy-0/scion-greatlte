@@ -1,5 +1,5 @@
 param(
-    [string]$ImgPath = "C:\Users\Rafi Saputra\Downloads\note8\xnu-greatlte-ios.img"
+    [string]$ImgPath = "$env:USERPROFILE\Downloads\note8\xnu-greatlte-ios.img"
 )
 $ErrorActionPreference = "Stop"
 $hostHash = (Get-FileHash -Algorithm SHA256 $ImgPath).Hash.ToLower()

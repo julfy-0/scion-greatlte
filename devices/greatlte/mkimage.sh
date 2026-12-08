@@ -4,7 +4,7 @@
 # adapted from Floppikrob/ios-galaxy-s8.
 #
 # Usage:
-#   devices/greatlte/mkimage.sh -b <stock_note8_boot.img> [-o xnu-greatlte.img] [-k hakios-kernel] [-r ramdisk|none] [boot-args...]
+#   devices/greatlte/mkimage.sh -b <stock_note8_boot.img> [-o xnu-greatlte.img] [-k hakios-kernel] [-r ramdisk|none] [-a extra-boot-args] [boot-args...]
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -20,15 +20,20 @@ if [ -f "$ROOT/userland/hello" ]; then
 elif [ -f "$ROOT/prebuilt/userland/hello" ]; then
 	RAMDISK="$ROOT/prebuilt/userland/hello"
 fi
+# The same command line `make greatlte_defconfig` puts in .config (devices/greatlte/configs/greatlte.config):
+# a run with -a but no positional arguments gets it, one without either gets the .config's.
+DEFAULT_DAILY_ARGS="system_apfs=ufs_SYSTEM var_hfs=ufs_USERDATA_data gpu=1 backlight=1 metal=1 ca_vbl=1 fb_flip=1 fb_rt=1 fb_filter=0 fb_threads=4 cpufreq_gov=1 wifi=1 bt=7 fb_dpp=1 fb_zc=1 fb_ca_hz=120 cam_s9=7 cam_s9_ondemand=1 cam_s9_flip=3 mfc=5"
+APPEND_ARGS=""
 VERBOSE="-v"
 
-while getopts b:o:k:r:q opt; do
+while getopts b:o:k:r:qa: opt; do
 	case "$opt" in
 	b) STOCK_BOOT=$OPTARG ;;
 	o) OUT=$OPTARG ;;
 	k) KERNEL=$OPTARG ;;
 	r) RAMDISK=$OPTARG ;;
 	q) VERBOSE="" ;;
+	a) APPEND_ARGS=$OPTARG ;;
 	*) sed -n '2,9p' "$0"; exit 2 ;;
 	esac
 done
@@ -42,9 +47,27 @@ if [ -n "$RAMDISK" ] && [ ! -f "$RAMDISK" ]; then
 	echo "mkimage.sh: ramdisk not found: $RAMDISK" >&2
 	exit 1
 fi
+if [ -n "$RAMDISK" ] && [[ "$RAMDISK" == *.apfs ]] && [ -z "${ALLOW_MISSING_FW:-}" ]; then
+	FW_LIST=""
+	if [ -x "$ROOT/apfs-work/apfs-tool" ]; then
+		FW_LIST=$("$ROOT/apfs-work/apfs-tool" ls "$RAMDISK" /fw 2>/dev/null || true)
+	elif [ -f "$ROOT/tools/apfs/apfs.py" ]; then
+		FW_LIST=$(python3 "$ROOT/tools/apfs/apfs.py" ls "$RAMDISK" /fw 2>/dev/null || true)
+	fi
+	if [ -n "$FW_LIST" ]; then
+		for req in brcmfmac4361b0-pcie.bin bcm4361B0.hcd; do
+			echo "$FW_LIST" | grep -q "$req" || {
+				echo "mkimage.sh: $RAMDISK is missing /fw/$req (copy from fw-wifi/fw-bt or set ALLOW_MISSING_FW=1)" >&2
+				exit 1
+			}
+		done
+	fi
+fi
 
 ARGS="$*"
-if [ -z "$ARGS" ]; then
+if [ -z "$ARGS" ] && [ -n "$APPEND_ARGS" ]; then
+	ARGS="$DEFAULT_DAILY_ARGS $APPEND_ARGS"
+elif [ -z "$ARGS" ]; then
 	grep -q '^CONFIG_DEVICE="greatlte"' .config 2>/dev/null || {
 		echo "mkimage.sh: .config is not greatlte: run make greatlte_defconfig first, or pass boot-args" >&2; exit 1;
 	}

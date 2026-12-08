@@ -749,6 +749,9 @@ extern IOHIDEventRef IOHIDEventCreateKeyboardEvent(CFAllocatorRef allocator, uin
     Boolean down, uint32_t options);
 extern void IOHIDEventAppendEvent(IOHIDEventRef parent, IOHIDEventRef child, uint32_t options);
 extern void IOHIDEventSetIntegerValue(IOHIDEventRef event, uint32_t field, CFIndex value);
+extern void IOHIDEventSetFloatValue(IOHIDEventRef event, uint32_t field, double value);
+extern IOHIDEventRef IOHIDEventCreateAmbientLightSensorEvent(CFAllocatorRef allocator, uint64_t time, uint32_t level,
+    uint32_t options);
 
 #define HID_CLIENT_SIMPLE               4       /* a client that only sends */
 #define HID_CLIENT_RATE_CONTROLLED      3       /* what IOHIDEventSystemClientCreate() makes */
@@ -840,6 +843,12 @@ service_copy_property(__unused void *target, void *refcon, __unused IOHIDService
 #define TOUCH_MODE_OFF          0xff
 static volatile int touch_mode;
 
+static struct service *als_service_made;
+static IOHIDServiceClientRef als_service_client;
+static volatile uint32_t als_last_lux = 50;
+static int als_report_interval = -1;
+static void sensor_send(IOHIDServiceClientRef service, struct service *made, IOHIDEventRef event, uint32_t type);
+
 /* What the event server tells a service of ours: said once per name, to learn what there is. */
 static Boolean
 service_set_property(__unused void *target, void *refcon, __unused IOHIDServiceClientRef service, CFStringRef key,
@@ -867,6 +876,24 @@ service_set_property(__unused void *target, void *refcon, __unused IOHIDServiceC
 			say("hakios: input: touch detection mode %#x\n", mode);
 		}
 		touch_mode = mode;
+	}
+	if (als_service_made != NULL && refcon == als_service_made && key != NULL && value != NULL &&
+	    CFEqual(key, CFSTR("ReportInterval")) && CFGetTypeID(value) == CFNumberGetTypeID()) {
+		int interval = 0;
+
+		CFNumberGetValue(value, kCFNumberIntType, &interval);
+		if (als_report_interval <= 0 && interval > 0 && als_service_client != NULL) {
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_MSEC),
+			    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+				uint32_t lux = als_last_lux;
+				IOHIDEventRef ev = IOHIDEventCreateAmbientLightSensorEvent(NULL, mach_absolute_time(), lux, 0);
+				if (ev != NULL) {
+					IOHIDEventSetFloatValue(ev, 0xc000b /* FIELD_ALS_ILLUMINANCE */, (double)lux);
+					sensor_send(als_service_client, als_service_made, ev, 12 /* HID_EVENT_ALS */);
+				}
+			});
+		}
+		als_report_interval = interval;
 	}
 	if (told == NULL) {
 		told = CFSetCreateMutable(NULL, 0, &kCFTypeSetCallBacks);
@@ -1391,6 +1418,8 @@ make_sensor_services(void)
 	CFDictionarySetValue(proximity, CFSTR("Placement"), one);
 	sensor.light = make_service_with(hid_client, "HakiOS ambient light sensor", HID_PAGE_APPLE_VENDOR,
 	    HID_USAGE_AMBIENT_LIGHT, false, NULL, &sensor.light_made);
+	als_service_client = sensor.light;
+	als_service_made = sensor.light_made;
 	sensor.accel = make_service_with(hid_client, "HakiOS accelerometer", HID_PAGE_APPLE_VENDOR, HID_USAGE_ACCELEROMETER,
 	    false, NULL, NULL);
 	sensor.proximity = make_service_with(hid_client, "HakiOS proximity sensor", HID_PAGE_APPLE_VENDOR,
@@ -1432,26 +1461,6 @@ sensors_thread(void *arg)
 		case HAKIOS_SENSOR_ACCEL: {
 			double k = (s.scale > 0 ? s.scale : 8) / 32768.0;
 			double x = -s.v[0] * k, y = -s.v[1] * k, z = -s.v[2] * k;  /* Android's sign to iOS's */
-			static int mirrored = -1;
-
-			/*
-			 * The Note9 (loader_platform=crownlte): with the S9's sensor position told to the hub, landscape came out
-			 * the wrong way round (seen 10 November 2026: the picture turned only when the phone was turned the other
-			 * way), portrait right. Its x is the other way: turned here.
-			 */
-			if (mirrored < 0) {
-				char arguments[1024] = "";
-				size_t size = sizeof(arguments) - 1;
-
-				mirrored = sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0 &&
-				    strstr(arguments, "loader_platform=crownlte") != NULL;
-			}
-			if (mirrored) {
-				/* both in-plane axes: held upright, the S9's y said upside down (seen 10 November 2026, step 55) */
-				x = -x;
-				y = -y;
-			}
-
 			orientation_from(x, y, z, now_us);
 			if (sensor.accel != NULL) {
 				sensor_send(sensor.accel, NULL, IOHIDEventCreateAccelerometerEvent(NULL, s.time, x, y, z, 0),
@@ -1476,6 +1485,7 @@ sensors_thread(void *arg)
 		case HAKIOS_SENSOR_LIGHT: {
 			uint32_t lux = (uint32_t)(s.v[0] < 0 ? 0 : s.v[0]);
 			uint32_t diff = lux > lux_sent ? lux - lux_sent : lux_sent - lux;
+			als_last_lux = lux;
 
 			/* on a change of more than 5 % (or 2 lux), and once a second anyway */
 			if (sensor.light != NULL && (lux_sent == UINT32_MAX || diff * 20 > lux_sent || diff > 2 ||
@@ -1610,6 +1620,10 @@ input_thread(__unused void *arg)
 				send_button(buttons, &press);
 				press.type = HAKIOS_BUTTON_UP;
 				send_button(buttons, &press);
+				/* The screen is waking: report touches from now on rather than swallowing them as
+				 * wake taps while backboardd still has us in TOUCH_MODE_WAKE (0xfe). Otherwise the
+				 * first real touches after the double-tap are lost and touch appears dead after doze. */
+				touch_mode = 1;
 				last_tap_us = 0;
 				last_tap_finger = UINT32_MAX;
 			} else {

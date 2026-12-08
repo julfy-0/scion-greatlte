@@ -234,7 +234,10 @@ DENY = ('watchdog', 'CommCenter', 'wifi', 'WiFi', 'bluetooth', 'BTServer', 'soft
         'voicemail', 'amsengagementd',
         # fairplayd.H2 is in the full image (SYSTEM_FULL=1) and exits 0 the moment it starts (no FairPlay user client in
         # this kernel); KeepAlive brought it back every 10 s for nothing (Note9, 14 November 2026)
-        'fairplayd')
+        'fairplayd',
+        # measured on the Note8 (28 November 2026): coreduetd burned 68-92% of an M2 BIG core continuously even during
+        # Doze (90 s CPU over 130 s); ScreenTimeAgent spammed 674 CoreData errors per boot for the missing remotemanagementd store.
+        'coreduetd', 'ScreenTimeAgent')
 
 # ALLOW="word ..." in the environment lets jobs through that DENY would stop: for trying one out
 DENY = tuple(word for word in DENY if word not in os.environ.get('ALLOW', '').split())

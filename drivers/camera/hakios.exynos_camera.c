@@ -229,6 +229,9 @@
 #include <sys/systm.h>
 #include <sys/uio.h>
 #include <vm/vm_kern.h>
+#include "hakios.s5k2l2_tables.h"
+#include "hakios.s5k3m3_tables.h"
+#include "hakios.c73c3_fw.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t pe_arm_get_soc_base_phys(void);
@@ -262,9 +265,12 @@ say(const char *format, ...)
 #define PMIC_ID         0x00
 #define LDO_ON          0x80
 #define LDO_VSEL        0x7f
+#define B1CTRL1         0x0B            /* BUCK1, VDDD_CORE_0.8V_COMP: [7:6] enable (3: on) */
+#define B1CTRL2         0x0C            /* BUCK1's voltage: 400 mV + 6.25 mV n */
 #define B2CTRL1         0x0D            /* BUCK2, VDD_EXT_1P3_PB02: [7:6] the enable (3: on) */
 #define B2CTRL2         0x0E            /* BUCK2's voltage: 400 mV + 6.25 mV n */
 #define BUCK_ON         0xC0
+#define BUCK1_VSEL      0x40            /* 0.80 V */
 #define BUCK2_VSEL      0x90            /* 1.3 V */
 
 static const struct ldo {
@@ -283,9 +289,33 @@ static const struct ldo {
 #define VDDAF           3
 #define NLDOS           (sizeof(ldos) / sizeof(ldos[0]))
 
+static uint32_t cam_rear_probe;
+static uint8_t b1ctrl1_found, b1ctrl2_found;
+
+static const struct ldo rear_ldos[] = {
+	{ "VDDD_NORET_0.9V_COMP (LDO1)", 0x1E, 0x1C, true },
+	{ "VDDD_CORE_1.0V_COMP (LDO2)", 0x1F, 0x20, true },
+	{ "VDDD_1.2V_CAM (LDO3)", 0x20, 0x24, true },
+	{ "VDDD_RET_1.0V_COMP (LDO4)", 0x21, 0x24, true },
+	{ "VDDIO_1.8V_CAM (LDO7)", 0x24, 0x30, true },
+	{ "VDDIO_1.8V_COMP (LDO8)", 0x25, 0x30, true },
+	{ "VDDA_1.8V_COMP (LDO9)", 0x26, 0x30, true },
+	{ "VDDA_2.9V_CAM (LDO11)", 0x28, 0x5E, true },
+	{ "VDDAF_2.8V_CAM (LDO12)", 0x29, 0x58, true },
+	{ "OIS_VM_2.8V (LDO14)", 0x2B, 0x58, true },
+	{ "OIS_VDD_2.8V (LDO15)", 0x2C, 0x58, true },
+	{ "OIS_VDD_1.8V (LDO17)", 0x2E, 0x30, true },
+};
+enum {
+	R_COMP_NORET = 0, R_COMP_CORE10, R_VDDD, R_COMP_RET, R_VDDIO, R_COMP_IO,
+	R_COMP_AVDD, R_VDDA, R_VDDAF, R_OIS_VM, R_OIS_VDD28, R_OIS_VDD18,
+};
+#define NRLDOS          (sizeof(rear_ldos) / sizeof(rear_ldos[0]))
+
 static struct hakios_hsi2c pmic_bus = {
 	.name = "cam-s2mpb02",
 	.regs_pa = 0x10920000,                  /* hsi2c@10920000: USI10 of PERIC1 */
+	.lock = NULL,                           /* set to the shared lock on greatlte (flashlight shares this bus) */
 	.usi_mode_pa = 0x1081103C,              /* usi@1081103C: its mode word */
 	.cmu_pa = 0x10800000, .cmu_size = 0x4000,       /* CMU_PERIC1 */
 	.gates = { 0x2048, 0x20AC, 0x2114, 0x2118 }, .ngates = 4,
@@ -313,6 +343,91 @@ static struct hakios_hsi2c sensor_bus = {
 	.pins_mask = 0xff00u, .pins_want = 0x3300u,
 	.ipclk_mhz = 400, .bus_hz = 400000,     /* clock-frequency = <400000> */
 };
+
+/* ---- the front AF actuator (AK7372 on greatlte hsi2c_28 / USI11_1) ---- */
+
+#define AF_ADDR         0x0C
+static struct hakios_hsi2c af_bus = {
+	.name = "cam-ak7372",
+	.regs_pa = 0x10930000,                  /* hsi2c_28: USI11_1 */
+	.usi_mode_pa = 0x10821024,
+	.usi_mode = 3,
+	.cmu_pa = 0x10800000, .cmu_size = 0x4000,
+	.gates = { 0x20BC, 0x20C0 }, .ngates = 2,
+	.qch = 0x3060, .div = 0, .mux = 0x0280,
+	.pins_pa = 0x10980140,                  /* gpe4-2/3, function 2 */
+	.pins_mask = 0xff00u, .pins_want = 0x2200u,
+	.ipclk_mhz = 26, .bus_hz = 400000,
+};
+static bool af_ready;
+static uint32_t af_pos = 180, af_target = 180;
+static bool af_pending;
+
+/* ---- the rear camera's buses (greatlte hsi2c_1 / HSI2C_CAM0 and hsi2c_2 / HSI2C_CAM1) ---- */
+
+static struct hakios_hsi2c rear_sensor_bus = {
+	.name = "cam-rear",
+	.regs_pa = 0x10990000,                  /* hsi2c_1: HSI2C_CAM0 */
+	.usi_mode_pa = 0, .usi_mode = 0,
+	.cmu_pa = 0x10800000, .cmu_size = 0x4000,
+	.gates = { 0x202C }, .ngates = 1,
+	.qch = 0x3004, .div = 0, .mux = 0x0100,
+	.pins_pa = 0x10980060,                  /* gpc2-0/1, function 2 */
+	.pins_mask = 0xffu, .pins_want = 0x22u,
+	.ipclk_mhz = 200, .bus_hz = 400000,
+};
+
+static struct hakios_hsi2c rear_af_bus = {
+	.name = "cam-rear-af",
+	.regs_pa = 0x109A0000,                  /* hsi2c_2: HSI2C_CAM1 */
+	.usi_mode_pa = 0, .usi_mode = 0,
+	.cmu_pa = 0x10800000, .cmu_size = 0x4000,
+	.gates = { 0x2030 }, .ngates = 1,
+	.qch = 0x3008, .div = 0, .mux = 0x0100,
+	.pins_pa = 0x10980060,                  /* gpc2-2/3, function 2 */
+	.pins_mask = 0xff00u, .pins_want = 0x2200u,
+	.ipclk_mhz = 200, .bus_hz = 400000,
+};
+
+/* ---- the rear telephoto camera's buses (greatlte hsi2c_3 / HSI2C_CAM2 and hsi2c_4 / HSI2C_CAM3) ---- */
+
+static struct hakios_hsi2c tele_sensor_bus = {
+	.name = "cam-3m3",
+	.regs_pa = 0x109B0000,                  /* hsi2c_3: HSI2C_CAM2 */
+	.usi_mode_pa = 0, .usi_mode = 0,
+	.cmu_pa = 0x10800000, .cmu_size = 0x4000,
+	.gates = { 0x2034 }, .ngates = 1,
+	.qch = 0x300C, .div = 0, .mux = 0x0100,
+	.pins_pa = 0x10980060,                  /* gpc2-4/5, function 2 */
+	.pins_mask = 0xff0000u, .pins_want = 0x220000u,
+	.ipclk_mhz = 26, .bus_hz = 400000,
+};
+
+static struct hakios_hsi2c tele_af_bus = {
+	.name = "cam-tele-af",
+	.regs_pa = 0x109C0000,                  /* hsi2c_4: HSI2C_CAM3 */
+	.usi_mode_pa = 0, .usi_mode = 0,
+	.cmu_pa = 0x10800000, .cmu_size = 0x4000,
+	.gates = { 0x2038 }, .ngates = 1,
+	.qch = 0x3010, .div = 0, .mux = 0x0100,
+	.pins_pa = 0x10980060,                  /* gpc2-6/7, function 2 */
+	.pins_mask = 0xff000000u, .pins_want = 0x22000000u,
+	.ipclk_mhz = 26, .bus_hz = 400000,
+};
+
+/* Active sensor routing (1 = Rear S5K3M3 on CSIS2, 2 = Front S5K3H1 on CSIS1) */
+static struct hakios_hsi2c *cur_sensor_bus = &sensor_bus;
+static struct hakios_hsi2c *cur_af_bus = &af_bus;
+static uint8_t cur_sensor_addr = SENSOR;
+static uint8_t cur_af_addr = AF_ADDR;
+static uint32_t active_sensor = 2;
+static uint32_t cur_lanes = 2;
+static uint32_t cur_iso_off = 0x0730;
+static uint32_t cur_dphy_reset_bit = (1u << 2);
+static uint32_t cur_flip = 2, cur_bayer = 3, cur_exp = 1000, cur_gain = 0x40;
+static uint32_t front_flip = 1, front_bayer = 0, front_exp = 1000, front_gain = 0x40;
+static uint32_t rear_flip = 0, rear_bayer = 1, rear_exp = 1200, rear_gain = 0x40;
+static vm_offset_t csis1_map, wdma1_map, csis2_map, wdma2_map;
 
 /* ---- pins and the clock ---- */
 
@@ -399,6 +514,20 @@ pmic_allowed(uint8_t reg, uint8_t value)
 			return value == ldos[i].vsel || value == (LDO_ON | ldos[i].vsel);
 		}
 	}
+	if (is_8895 || cam_rear_probe) {
+		for (uint32_t i = 0; i < NRLDOS; i++) {
+			if (rear_ldos[i].switched && reg == rear_ldos[i].reg) {
+				return value == rear_ldos[i].vsel || value == (LDO_ON | rear_ldos[i].vsel);
+			}
+		}
+		if (reg == B1CTRL2) {
+			return value == BUCK1_VSEL;
+		}
+		if (reg == B1CTRL1) {
+			return (value & ~BUCK_ON) == (b1ctrl1_found & ~BUCK_ON) &&
+			       ((value & BUCK_ON) == 0 || (value & BUCK_ON) == BUCK_ON);
+		}
+	}
 	if (reg == B2CTRL2) {
 		return value == BUCK2_VSEL;
 	}
@@ -426,8 +555,8 @@ pmic_put(uint8_t reg, uint8_t value, const char *name)
 	if (hakios_hsi2c_message(&pmic_bus, PMIC, false, buf, 2, true) != 0 || pmic_get(reg, &back) != 0) {
 		same = false;
 	} else {
-		/* BUCK2's control register: its enable bits read back (the rest is as found and not ours) */
-		same = reg == B2CTRL1 ? (back & BUCK_ON) == (value & BUCK_ON) : back == value;
+		/* BUCK1/BUCK2 control registers: their enable bits read back (the rest is as found and not ours) */
+		same = (reg == B2CTRL1 || reg == B1CTRL1) ? (back & BUCK_ON) == (value & BUCK_ON) : back == value;
 	}
 	if (!same) {
 		say("exynos_camera: S2MPB02 %#x (%s): wrote %#x, read back %#x (bus %#x): no more writing for this run\n",
@@ -576,6 +705,7 @@ power_down(void)
 		clock_mine = false;
 	}
 	powered = false;
+	af_ready = false;
 	say("exynos_camera: powered down: MCLK and reset low, the bus pins inputs, BUCK2 and the LDOs %s; CIS_CLK1's gate "
 	    "%x again\n", (mine[VDDD] || mine[VDDA] || mine[VDDIO] || mine[VDDAF] || buck2_mine) ?
 	    "NOT ALL OFF (a write failed)" : "off as found", gate_found);
@@ -586,9 +716,9 @@ static uint32_t
 sensor_get(uint16_t reg, uint8_t *buf, uint32_t len)
 {
 	uint8_t address[2] = { (uint8_t)(reg >> 8), (uint8_t)reg };
-	uint32_t error = hakios_hsi2c_message(&sensor_bus, sensor_addr, false, address, 2, false);
+	uint32_t error = hakios_hsi2c_message(cur_sensor_bus, cur_sensor_addr, false, address, 2, false);
 
-	return error ? error : hakios_hsi2c_message(&sensor_bus, sensor_addr, true, buf, len, true);
+	return error ? error : hakios_hsi2c_message(cur_sensor_bus, cur_sensor_addr, true, buf, len, true);
 }
 
 static void
@@ -732,30 +862,39 @@ static vm_offset_t sysmmu_pa = 0x16310000UL;
 #define HW_FORMAT_RAW10         0x2B
 #define HW_FORMAT_EMBEDDED      0x12
 #define HW_FORMAT_UNKNOWN       0x3F
-#define FRAME_W                 1632
-#define FRAME_H                 1224
-#define LINE_BYTES              (FRAME_W * 2)   /* the WDMA's RAW10 (PACK12 off): a pixel in 16 bits, little-endian, [9:0] */
-#define BUF_BYTES               (4u << 20)
+#define MAX_FRAME_W             3264
+#define MAX_RING_SLOTS          4
+static uint32_t cam_full;
+static uint32_t frame_w = 1632;
+static uint32_t frame_h = 1224;
+static uint32_t line_bytes = 3264;      /* the WDMA's RAW10 (PACK12 off): a pixel in 16 bits, little-endian, [9:0] */
+static uint32_t ring_slots = 4;
+static uint32_t slot_bytes = (4u << 20);
+static uint32_t mode_lines = 0x04F2;
+static uint32_t cam_line_ns = 26283;
+static uint32_t hssettle_8895 = 7;
+#define FRAME_W                 frame_w
+#define FRAME_H                 frame_h
+#define LINE_BYTES              line_bytes
+#define BUF_BYTES               slot_bytes
 #define CANARY                  0xA5
 /*
  * The frame's memory: none of XNU's own is below 4 GB on the S9 (its RAM is the bank from 0x880000000), so it is
  * physical memory of the lower bank that XNU does not manage: the camera's range in the table of that bank,
  * sys/hakios.exynos9810_mem.h, 32 MB from 0xD8000000 to 0xD9FFFFFF (the display's scan-out buffers below it, UFS's
- * own-mode memory above): a ring of four raw frames of 4 MB each (the WDMA's eight frame pointers take them in turn, pointer i
- * slot i % 4), then camshot's still (a raw frame copied out of the ring while the sensor streams on, cam_s9=7), then
- * its RGB picture (1632 x 1224 x 3). Mapped once, write-combined, through IOKit (hakios_physmap_wc(),
- * sys/hakios.physmap.h), never ml_io_map(). Nothing at or above 0xF0000000 (the modem's and ABOX's memory) is ever
- * given to the DMA.
+ * own-mode memory above): a ring of raw frames (4 slots of 4 MB at 1632 x 1224, or 2 slots of 16 MB at 3264 x 2448).
+ * Mapped once, write-combined, through IOKit (hakios_physmap_wc(), sys/hakios.physmap.h), never ml_io_map().
+ * Nothing at or above 0xF0000000 (the modem's and ABOX's memory) is ever given to the DMA.
  */
 #define MEM_PA                  EXYNOS9810_MEM_CAMERA_PA
 #define MEM_BYTES               ((uint32_t)EXYNOS9810_MEM_SIZE(CAMERA))
 #define MEM_FLOOR               EXYNOS9810_MEM_DPU_SCAN_END     /* the display's scan-out buffers end here */
 #define MEM_CEILING             EXYNOS9810_MEM_CAMERA_END       /* UFS's own-mode memory */
-#define RING_SLOTS              4
-#define SLOT_BYTES              BUF_BYTES       /* a raw frame's place: 3264 x 1224 = 3995136 bytes, in 4 MB */
-#define STILL_OFF               (RING_SLOTS * SLOT_BYTES)       /* camshot's copy of a frame of the stream */
-#define RGB_OFF                 (STILL_OFF + SLOT_BYTES)        /* camshot's picture */
-#define RGB_BYTES               (FRAME_W * FRAME_H * 3)
+#define RING_SLOTS              ring_slots
+#define SLOT_BYTES              slot_bytes
+#define STILL_OFF               (ring_slots * slot_bytes)       /* camshot's copy of a frame of the stream */
+#define RGB_OFF                 (STILL_OFF + slot_bytes)        /* camshot's picture */
+#define RGB_BYTES               (frame_w * frame_h * 3)
 
 static const uint64_t other_cmn_pa[3] = { 0x162B0400, 0x162D0400, 0x162E0400 };        /* CSIS0, 2, 3: read only */
 
@@ -848,7 +987,7 @@ sensor_put(uint16_t reg, uint16_t value, uint32_t bytes)
 	} else {
 		buf[2] = (uint8_t)value;
 	}
-	error = hakios_hsi2c_message(&sensor_bus, sensor_addr, false, buf, 2 + bytes, true);
+	error = hakios_hsi2c_message(cur_sensor_bus, cur_sensor_addr, false, buf, 2 + bytes, true);
 	if (error != 0) {
 		say("exynos_camera: the sensor did not take %#06x = %#x (%x)\n", reg, value, error);
 		sensor_broken = true;
@@ -881,7 +1020,31 @@ static const uint16_t mode_1632x1224[][2] = {
 	{ 0xB134, 0x0000 }, { 0x307C, 0x0340 }, { 0x3052, 0x0104 }, { 0x6214, 0x7970 }, { 0x0216, 0x0000 },
 };
 #define MODE_ENTRIES    (sizeof(mode_1632x1224) / sizeof(mode_1632x1224[0]))
-#define MODE_LINES      0x04F2          /* 0x0340 as the table leaves it */
+/*
+ * Setfile A's 3264 x 2448 at 30 frames a second (fimc-is-cis-3h1-setA.h, sensor_3h1_setfile_A_3264x2448_30fps):
+ * full 8 MP, two lanes at 1473.3 Mb/s a lane.
+ */
+static const uint16_t mode_3264x2448[][2] = {
+	{ 0xFCFC, 0x4000 }, { 0x6028, 0x2000 }, { 0x6214, 0x7971 }, { 0x6218, 0x7150 }, { 0x0344, 0x0010 },
+	{ 0x0348, 0x0CCF }, { 0x0346, 0x0010 }, { 0x034A, 0x099F }, { 0x034C, 0x0CC0 }, { 0x034E, 0x0990 },
+	{ 0x0342, 0x13D0 }, { 0x0340, 0x0A5C }, { 0x0900, 0x0011 }, { 0x0386, 0x0001 }, { 0x0400, 0x0000 },
+	{ 0x0404, 0x0010 }, { 0x379E, 0x0104 }, { 0x31B8, 0x0040 }, { 0x37FA, 0x0032 }, { 0xF46C, 0x0010 },
+	{ 0xF414, 0x64C6 }, { 0xF416, 0x002F }, { 0xF462, 0x0000 }, { 0xF464, 0x0000 }, { 0xF476, 0x0082 },
+	{ 0x37C2, 0x0804 }, { 0x37C6, 0x0203 }, { 0x37BE, 0x0909 }, { 0x37BA, 0x130D }, { 0xF44C, 0x0014 },
+	{ 0xF452, 0x000B }, { 0xF44E, 0x0012 }, { 0x37DE, 0x0000 }, { 0x37E0, 0x7FE7 }, { 0x37E2, 0x03FF },
+	{ 0x37F0, 0x007F }, { 0x0200, 0x13B8 }, { 0x021C, 0x13B8 }, { 0x3158, 0x0068 }, { 0x3254, 0x0001 },
+	{ 0x3258, 0x0001 }, { 0x325C, 0x0003 }, { 0x3260, 0x0002 }, { 0x3298, 0x000A }, { 0x32B8, 0x0002 },
+	{ 0x32BC, 0x0000 }, { 0x31B2, 0x0200 }, { 0x3ACE, 0xFECD }, { 0x3B00, 0xFEF6 }, { 0x3B32, 0xFEF6 },
+	{ 0x3E0C, 0x0FF7 }, { 0x3DF8, 0x1008 }, { 0x3E02, 0x1008 }, { 0x3AC4, 0xFF29 }, { 0x3AF6, 0xFF3E },
+	{ 0x3B28, 0xFF3E }, { 0x3E0A, 0x0FF7 }, { 0x3DF6, 0x1000 }, { 0x3E00, 0x1000 }, { 0x3ABA, 0xFF43 },
+	{ 0x3AEC, 0xFF7B }, { 0x3B1E, 0xFF7B }, { 0x3E08, 0x1000 }, { 0x3DF4, 0x0FF7 }, { 0x3DFE, 0x0FF7 },
+	{ 0x3DE4, 0x0001 }, { 0x3AA4, 0x0100 }, { 0xF4A2, 0x000C }, { 0x0136, 0x1A00 }, { 0x1130, 0x43CA },
+	{ 0x1132, 0x0000 }, { 0x0304, 0x0007 }, { 0x0306, 0x00A3 }, { 0x030C, 0x0003 }, { 0x030E, 0x0055 },
+	{ 0x300A, 0x0000 }, { 0x3092, 0x0001 }, { 0x31AA, 0x0001 }, { 0xB134, 0x0000 }, { 0x307C, 0x0340 },
+	{ 0x3052, 0x0104 }, { 0x6214, 0x7970 }, { 0x0216, 0x0100 },
+};
+#define MODE_FULL_ENTRIES       (sizeof(mode_3264x2448) / sizeof(mode_3264x2448[0]))
+#define MODE_LINES              mode_lines
 #define MODE_MARGIN     4               /* SENSOR_3H1_COARSE_INTEGRATION_TIME_MAX_MARGIN */
 
 /* ---- stopping things (also on the way out: no sleeping, bounded) ---- */
@@ -925,6 +1088,12 @@ stream_stop(void)
 	if (!streaming) {
 		return;
 	}
+	if (is_8895 && active_sensor == 1) {
+		(void)sensor_put(0x0100, 0x0000, 2);
+		streaming = false;
+		say("exynos_camera: the sensor told to stop streaming (0x0100 = 0)\n");
+		return;
+	}
 	(void)sensor_put(0x0104, 0x00, 1);
 	(void)sensor_put(0x6028, 0x4000, 2);
 	(void)sensor_put(0x0100, 0x00, 1);
@@ -954,11 +1123,11 @@ phy_off(void)
 	if (!phy_mine) {
 		return;
 	}
-	if (domain_up && (dphy_reset_found & DPHY_RESET_CSIS1) == 0) {
-		wr(sysreg_isppre, dphy_reset_off, rd(sysreg_isppre, dphy_reset_off) & ~DPHY_RESET_CSIS1);
+	if (domain_up && (dphy_reset_found & cur_dphy_reset_bit) == 0) {
+		wr(sysreg_isppre, dphy_reset_off, rd(sysreg_isppre, dphy_reset_off) & ~cur_dphy_reset_bit);
 	}
 	if ((iso_found & ISO_BYPASS) == 0) {
-		wr(pmu, PMU_DPHY_ISO_CSIS1, rd(pmu, PMU_DPHY_ISO_CSIS1) & ~ISO_BYPASS);
+		wr(pmu, cur_iso_off, rd(pmu, cur_iso_off) & ~ISO_BYPASS);
 	}
 	phy_mine = false;
 }
@@ -1074,6 +1243,8 @@ isp_status(const char *step)
 	    "6c AXI_D, 70 SYSREG):%s\n", step, line[1]);
 }
 
+static bool pd_reset_next;
+
 static bool
 isp_up(void)
 {
@@ -1088,7 +1259,7 @@ isp_up(void)
 		say("exynos_camera: 3: the PMU could not be mapped\n");
 		return false;
 	}
-	iso_found = rd(pmu, PMU_DPHY_ISO_CSIS1);
+	iso_found = rd(pmu, cur_iso_off);
 	status = rd(pmu, pmu_pd_status);
 	say("exynos_camera: 3: PD configuration %#x, status %#x; D-PHY isolation %#x\n",
 	    rd(pmu, pmu_pd_config), status, iso_found);
@@ -1098,10 +1269,12 @@ isp_up(void)
 	}
 	uint32_t pd_reset = 0;
 	PE_parse_boot_argn("cam_s9_pd_reset", &pd_reset, sizeof(pd_reset));
-	if ((status & PD_ON) == PD_ON && pd_reset) {
+	if ((status & PD_ON) == PD_ON && (pd_reset || pd_reset_next)) {
+		pd_reset_next = false;
 		say("exynos_camera: 3: PD is on already; resetting PD_CAM (off -> on)\n");
 		wr(pmu, pmu_pd_config, rd(pmu, pmu_pd_config) & ~PD_ON);
 		(void)wait_for(pmu, pmu_pd_status, PD_ON, 0, PD_WAIT_US, true);
+		delay_for_interval(5, NSEC_PER_MSEC);
 		status = rd(pmu, pmu_pd_status);
 	}
 	if ((status & PD_ON) == PD_ON) {
@@ -1143,9 +1316,13 @@ isp_up(void)
 	if (cmu_isppre == 0) {
 		cmu_isppre = ml_io_map(cmu_isp_pa, 0x8000);
 		sysreg_isppre = ml_io_map(sysreg_isp_pa, 0x2000);
-		csis = ml_io_map(csis1_pa, 0x1000);
-		dphy = csis1_phy_pa ? ml_io_map(csis1_phy_pa, 0x3000) : csis;
-		wdma = ml_io_map(csis1_wdma_pa, 0x1000);
+		csis1_map = ml_io_map(csis1_pa, 0x1000);
+		dphy = csis1_phy_pa ? ml_io_map(csis1_phy_pa, 0x3000) : csis1_map;
+		wdma1_map = ml_io_map(csis1_wdma_pa, 0x1000);
+		if (is_8895) {
+			csis2_map = ml_io_map(0x12CC0000UL, 0x1000);
+			wdma2_map = ml_io_map(0x12CC1000UL, 0x1000);
+		}
 		cdma = ml_io_map(csis_dma_pa, 0x1000);
 		if (is_8895 || cam_mmu_probe) {
 			mmu = ml_io_map(sysmmu_pa, 0x1000);
@@ -1156,6 +1333,8 @@ isp_up(void)
 			}
 		}
 	}
+	csis = (is_8895 && active_sensor == 1) ? csis2_map : csis1_map;
+	wdma = (is_8895 && active_sensor == 1) ? wdma2_map : wdma1_map;
 	if (cmu_isppre == 0 || sysreg_isppre == 0 || csis == 0 || dphy == 0 || wdma == 0 || cdma == 0 ||
 	    ((is_8895 || cam_mmu_probe) && mmu == 0) ||
 	    (cam_probe && (other_cmn[0] == 0 || other_cmn[1] == 0 || other_cmn[2] == 0))) {
@@ -1365,13 +1544,13 @@ buffer_report(const char *step)
 static void
 phy_on(void)
 {
-	say("exynos_camera: 4: the D-PHY (CSIS1): isolation bypass, PMU 0x730 %#x |= 1; reset bit 2 (%#x) cleared, then set\n",
-	    iso_found, rd(sysreg_isppre, dphy_reset_off));
+	say("exynos_camera: 4: the D-PHY (CSIS%u): isolation bypass, PMU %#x %#x |= 1; reset (%#x) cleared, then set\n",
+	    (is_8895 && active_sensor == 1) ? 2 : 1, cur_iso_off, iso_found, rd(sysreg_isppre, dphy_reset_off));
 	phy_mine = true;
-	wr(pmu, PMU_DPHY_ISO_CSIS1, rd(pmu, PMU_DPHY_ISO_CSIS1) | ISO_BYPASS);
-	wr(sysreg_isppre, dphy_reset_off, rd(sysreg_isppre, dphy_reset_off) & ~DPHY_RESET_CSIS1);
-	wr(sysreg_isppre, dphy_reset_off, rd(sysreg_isppre, dphy_reset_off) | DPHY_RESET_CSIS1);
-	say("exynos_camera: 4: the D-PHY: isolation %#x, resets %#x\n", rd(pmu, PMU_DPHY_ISO_CSIS1),
+	wr(pmu, cur_iso_off, rd(pmu, cur_iso_off) | ISO_BYPASS);
+	wr(sysreg_isppre, dphy_reset_off, rd(sysreg_isppre, dphy_reset_off) & ~cur_dphy_reset_bit);
+	wr(sysreg_isppre, dphy_reset_off, rd(sysreg_isppre, dphy_reset_off) | cur_dphy_reset_bit);
+	say("exynos_camera: 4: the D-PHY: isolation %#x, resets %#x\n", rd(pmu, cur_iso_off),
 	    rd(sysreg_isppre, dphy_reset_off));
 }
 
@@ -1392,9 +1571,9 @@ link_setup(void)
 	wr(csis, CSIS_INT_SRC0, rd(csis, CSIS_INT_SRC0));
 	wr(csis, CSIS_INT_SRC1, rd(csis, CSIS_INT_SRC1));
 	v = rd(csis, CSIS_CMN_CTRL) & ~((3u << CMN_LANES_SHIFT) | (3u << CMN_INTERLEAVE_SHIFT));
-	wr(csis, CSIS_CMN_CTRL, v | (1u << CMN_LANES_SHIFT) | (3u << CMN_INTERLEAVE_SHIFT));
+	wr(csis, CSIS_CMN_CTRL, v | ((cur_lanes - 1u) << CMN_LANES_SHIFT) | (3u << CMN_INTERLEAVE_SHIFT));
 	wr(csis, CSIS_PHY_CMN_CTRL, (rd(csis, CSIS_PHY_CMN_CTRL) & ~(0xfu << PHY_ENABLE_DAT_SHIFT)) |
-	    (3u << PHY_ENABLE_DAT_SHIFT));
+	    ((((1u << cur_lanes) - 1u) & 0xfu) << PHY_ENABLE_DAT_SHIFT));
 	/* VC0 RAW10 1632 x 1224, two pixels a clock; CH1 nothing; CH2 VC0's embedded data (0 x 0); CH3 nothing */
 	wr(csis, CSIS_ISP_CONFIG(0), (rd(csis, CSIS_ISP_CONFIG(0)) & ~0x33ffu) | (1u << 12) | (HW_FORMAT_RAW10 << 2) | 0);
 	wr(csis, CSIS_ISP_RESOL(0), (FRAME_H << 16) | FRAME_W);
@@ -1656,9 +1835,15 @@ phy_setup(void)
 		wr(csis, 0x718, 0x9E003E00);
 		wr(csis, 0x71C, 0x46);
 		wr(csis, 0x720, 0xC000002C);
-		wr(csis, 0x724, 0xC000);
+		if (active_sensor == 1) {
+			wr(csis, 0x728, 0x3FEA);
+			wr(csis, 0x72C, 0xC0000);
+			wr(csis, 0x730, 0x140);
+		} else {
+			wr(csis, 0x724, 0xC000);
+		}
 		wr(csis, CSIS_PHY_CMN_CTRL, (rd(csis, CSIS_PHY_CMN_CTRL) & 0x0000ffffu) |
-		    ((uint32_t)SETTLE_719 << 24) | (1u << 16));
+		    (hssettle_8895 << 24) | (1u << 16));
 		say("exynos_camera: 5: the D-PHY (v5.0): PHY_CMN_CTRL %#x\n", rd(csis, CSIS_PHY_CMN_CTRL));
 		return;
 	}
@@ -1724,11 +1909,11 @@ patch_mean(uint32_t stride)
  * shows in frame N + 3 (seen on the phone, 3 November: the sensor latches it at a frame start, and the next frame has
  * begun integrating already), so each one is measured on the third frame after it.
  */
-#define AE_AIM                  ((1023 - BLACK_LEVEL) * 18 / 100)
+#define AE_AIM                  ((1023 - BLACK_LEVEL) * 22 / 100)
 #define BLACK_LEVEL             64
 #define AE_CLIP                 1000            /* a sample at or above this is clipped */
 
-static uint32_t ae_lines, ae_again = 0x20, ae_dgain = 0x100;   /* as last written */
+static uint32_t ae_lines, ae_again = 0x20, ae_dgain = 0x100, ae_fll = 0x04F2;   /* as last written */
 static uint32_t again_min = 0x20, again_max = 0x200, dgain_max = 0x400;
 static uint32_t cam_ae = 1, cam_ae_frames = 15, cam_dgain = 0x400;
 static uint32_t shot_slot;               /* the ring's slot of the frame taken */
@@ -1740,7 +1925,7 @@ struct meter {
 	uint32_t cells;
 };
 
-static uint32_t cam_bayer = 1, cam_stride;
+static uint32_t cam_bayer = 1, cam_stride, cam_flip;
 static const uint8_t bayer_place[4][4] = {      /* the colour of a cell's four places (0 R, 1 G, 2 B), row by row */
 	{ 0, 1, 1, 2 }, { 1, 0, 2, 1 }, { 1, 2, 0, 1 }, { 2, 1, 1, 0 },
 };
@@ -1748,15 +1933,15 @@ static const uint8_t bayer_place[4][4] = {      /* the colour of a cell's four p
 static void
 meter(vm_offset_t raw, struct meter *m)
 {
-	const uint8_t *place = bayer_place[cam_bayer & 3];
+	const uint8_t *place = bayer_place[cur_bayer & 3];
 	uint64_t sum[3] = { 0, 0, 0 };
-	uint32_t n = 0, clip = 0;
+	uint32_t n = 0, clip = 0, step = FRAME_W > 2016 ? 32 : 16;
 
-	for (uint32_t y = FRAME_H / 4; y < FRAME_H * 3 / 4; y += 16) {
+	for (uint32_t y = FRAME_H / 4; y < FRAME_H * 3 / 4; y += step) {
 		const volatile uint32_t *top = (const volatile uint32_t *)(raw + (uint64_t)y * LINE_BYTES);
 		const volatile uint32_t *bottom = (const volatile uint32_t *)(raw + (uint64_t)(y + 1) * LINE_BYTES);
 
-		for (uint32_t x = FRAME_W / 4; x < FRAME_W * 3 / 4; x += 16) {
+		for (uint32_t x = FRAME_W / 4; x < FRAME_W * 3 / 4; x += step) {
 			uint32_t a = top[x / 2], b = bottom[x / 2];
 			uint32_t v[4] = { a & 0x3ff, (a >> 16) & 0x3ff, b & 0x3ff, (b >> 16) & 0x3ff };
 
@@ -1775,19 +1960,42 @@ meter(vm_offset_t raw, struct meter *m)
 }
 
 static bool
-exposure_put(uint32_t lines, uint32_t again, uint32_t dgain)
+exposure_put_fll(uint32_t lines, uint32_t again, uint32_t dgain, uint32_t fll)
 {
 	bool ok;
 
-	ok = sensor_put(0x0104, 0x01, 1) && sensor_put(0x0202, (uint16_t)lines, 2) && sensor_put(0x0204, (uint16_t)again, 2)
-	    && sensor_put(0x020E, (uint16_t)dgain, 2);
-	(void)sensor_put(0x0104, 0x00, 1);
+	if (fll < MODE_LINES) {
+		fll = MODE_LINES;
+	}
+	if (fll > 2u * MODE_LINES) {
+		fll = 2u * MODE_LINES;
+	}
+	if (lines > fll - MODE_MARGIN) {
+		lines = fll - MODE_MARGIN;
+	}
+	if (is_8895 && active_sensor == 1) {
+		ok = (fll == ae_fll || sensor_put(0x0340, (uint16_t)fll, 2)) &&
+		    sensor_put(0x0202, (uint16_t)lines, 2) && sensor_put(0x0204, (uint16_t)again, 2) &&
+		    sensor_put(0x020E, (uint16_t)dgain, 2);
+	} else {
+		ok = sensor_put(0x0104, 0x01, 1) && (fll == ae_fll || sensor_put(0x0340, (uint16_t)fll, 2)) &&
+		    sensor_put(0x0202, (uint16_t)lines, 2) && sensor_put(0x0204, (uint16_t)again, 2) &&
+		    sensor_put(0x020E, (uint16_t)dgain, 2);
+		(void)sensor_put(0x0104, 0x00, 1);
+	}
 	if (ok) {
 		ae_lines = lines;
 		ae_again = again;
 		ae_dgain = dgain;
+		ae_fll = fll;
 	}
 	return ok;
+}
+
+static bool
+exposure_put(uint32_t lines, uint32_t again, uint32_t dgain)
+{
+	return exposure_put_fll(lines, again, dgain, MODE_LINES);
 }
 
 /* the exposure in 1/256 of a line at 1x: lines x analog x digital */
@@ -1863,24 +2071,63 @@ gains_read(void)
 static bool
 mode_load(void)
 {
-	uint32_t exp = cam_exp;
+	uint32_t exp = cur_exp;
 
+	ae_fll = MODE_LINES;
 	exp = exp < 2 ? 2 : exp;
 	exp = exp > MODE_LINES - MODE_MARGIN ? MODE_LINES - MODE_MARGIN : exp;
-	say("exynos_camera: 5: the sensor's mode: setfile A's 1632 x 1224 at 30 frames a second, %u 16-bit writes; then "
+
+	if (is_8895 && active_sensor == 1) {
+		const struct { const struct s5k3m3_op *t; uint32_t cnt; } tables[2] = {
+			{ s5k3m3_global, (uint32_t)(sizeof(s5k3m3_global) / sizeof(s5k3m3_global[0])) },
+			{ s5k3m3_2016x1512, (uint32_t)(sizeof(s5k3m3_2016x1512) / sizeof(s5k3m3_2016x1512[0])) },
+		};
+		say("exynos_camera: 5: rear S5K3M3 mode %u x %u at 30 fps (%u+%u ops), exposure %u, gain %#x\n",
+		    FRAME_W, FRAME_H, tables[0].cnt, tables[1].cnt, exp, cur_gain);
+		for (uint32_t ti = 0; ti < 2; ti++) {
+			const struct s5k3m3_op *t = tables[ti].t;
+			uint32_t cnt = tables[ti].cnt;
+			for (uint32_t idx = 0; idx < cnt; idx++) {
+				if (t[idx].size == 0) {
+					delay_for_interval(t[idx].val ? t[idx].val : 1000, NSEC_PER_USEC);
+				} else if (!sensor_put(t[idx].reg, t[idx].val, t[idx].size == 1 ? 1u : 2u)) {
+					return false;
+				}
+			}
+		}
+		if (cur_flip != 0 && !sensor_put(0x0101, (uint16_t)cur_flip, 1)) {
+			return false;
+		}
+		gains_read();
+		if (!exposure_put(exp, cur_gain, 0x100)) {
+			return false;
+		}
+		say("exynos_camera: 5: read back: output %u x %u, frame %u lines of %u clocks, exposure %u, gain %#x, digital %#x\n",
+		    sensor_get16(0x034C), sensor_get16(0x034E), sensor_get16(0x0340), sensor_get16(0x0342), sensor_get16(0x0202),
+		    sensor_get16(0x0204), sensor_get16(0x020E));
+		return true;
+	}
+
+	const uint16_t (*table)[2] = cam_full ? mode_3264x2448 : mode_1632x1224;
+	uint32_t entries = (uint32_t)(cam_full ? MODE_FULL_ENTRIES : MODE_ENTRIES);
+
+	say("exynos_camera: 5: the sensor's mode: setfile A's %u x %u at 30 frames a second, %u 16-bit writes; then "
 	    "0x3092 = 0, exposure %u lines (0x0202), analog gain %#x (0x0204, 0x20 is 1x), digital 1x; auto-exposure %s\n",
-	    (unsigned)MODE_ENTRIES, exp, cam_gain, cam_ae ? "on" : "off (cam_s9_ae=0)");
+	    FRAME_W, FRAME_H, entries, exp, cur_gain, cam_ae ? "on" : "off (cam_s9_ae=0)");
 	delay_for_interval(3, NSEC_PER_MSEC);
-	for (uint32_t i = 0; i < MODE_ENTRIES; i++) {
-		if (!sensor_put(mode_1632x1224[i][0], mode_1632x1224[i][1], 2)) {
+	for (uint32_t i = 0; i < entries; i++) {
+		if (!sensor_put(table[i][0], table[i][1], 2)) {
 			return false;
 		}
 	}
 	if (!sensor_put(0x3092, 0x0000, 2) || !sensor_put(0x6028, 0x2000, 2)) {
 		return false;
 	}
+	if (cur_flip != 0 && !sensor_put(0x0101, (uint16_t)cur_flip, 1)) {
+		return false;
+	}
 	gains_read();
-	if (!exposure_put(exp, cam_gain, 0x100)) {
+	if (!exposure_put(exp, cur_gain, 0x100)) {
 		return false;
 	}
 	say("exynos_camera: 5: read back: output %u x %u, frame %u lines of %u clocks, exposure %u, gain %#x, digital %#x\n",
@@ -1891,6 +2138,7 @@ mode_load(void)
 
 static int last_act_ptr = -1;
 static int last_returned_ptr = -1;
+static uint32_t frm_end_hits, act_ptr_hits, wdma_recoveries;
 
 /* the link up and the ring given to the WDMA, then the sensor streaming; false if a step failed */
 static bool
@@ -1899,9 +2147,18 @@ stream_start(void)
 	uint8_t frames = 0xff;
 	uint64_t until;
 
-	phy_setup();
+	if (!is_8895) {
+		phy_setup();
+	} else {
+		wr(cdma, CDMA_CTRL, rd(cdma, CDMA_CTRL) | 1u);
+		(void)wait_for(cdma, CDMA_CTRL, 1u, 0, 1000, false);
+		wr(cdma, CDMA_CTRL, rd(cdma, CDMA_CTRL) & ~1u);
+	}
 	if (!link_setup()) {
 		return false;
+	}
+	if (is_8895) {
+		phy_setup();
 	}
 	dma_common();
 	buffer_fill();
@@ -1925,14 +2182,22 @@ stream_start(void)
 	wr(csis, CSIS_PHY_CMN_CTRL, rd(csis, CSIS_PHY_CMN_CTRL) | PHY_ENABLE_CLK);
 	wr(csis, CSIS_CMN_CTRL, rd(csis, CSIS_CMN_CTRL) & ~CMN_QCHANNEL_EN);
 	wr(csis, CSIS_CMN_CTRL, rd(csis, CSIS_CMN_CTRL) | CMN_CSI_EN);
-	say("exynos_camera: 5: STREAM ON: 0x0104 = 0, 8 ms, 0x6028 = 0x4000, 0x0100 = 1, 0x0216 = 0\n");
-	if (!sensor_put(0x0104, 0x00, 1)) {
-		return false;
-	}
-	delay_for_interval(8, NSEC_PER_MSEC);
-	streaming = true;
-	if (!sensor_put(0x6028, 0x4000, 2) || !sensor_put(0x0100, 0x01, 1) || !sensor_put(0x0216, 0x00, 1)) {
-		return false;
+	if (is_8895 && active_sensor == 1) {
+		say("exynos_camera: 5: STREAM ON (S5K3M3): 0x0100 = 0x0100\n");
+		streaming = true;
+		if (!sensor_put(0x0100, 0x0100, 2)) {
+			return false;
+		}
+	} else {
+		say("exynos_camera: 5: STREAM ON: 0x0104 = 0, 8 ms, 0x6028 = 0x4000, 0x0100 = 1, 0x0216 = 0\n");
+		if (!sensor_put(0x0104, 0x00, 1)) {
+			return false;
+		}
+		delay_for_interval(8, NSEC_PER_MSEC);
+		streaming = true;
+		if (!sensor_put(0x6028, 0x4000, 2) || !sensor_put(0x0100, 0x01, 1) || !sensor_put(0x0216, 0x00, 1)) {
+			return false;
+		}
 	}
 	nanoseconds_to_absolutetime(300 * NSEC_PER_MSEC, &until);
 	until += mach_absolute_time();
@@ -1968,15 +2233,99 @@ slot_written(void)
 	return mask;
 }
 
+static void
+wdma_recover_8895(uint32_t was_act, uint32_t was_isrc, uint32_t was_csis0)
+{
+	uint32_t level = 1;
+
+	wr(wdma, VCMN + VCMN_CMN_CTRL, rd(wdma, VCMN + VCMN_CMN_CTRL) & ~1u);
+	wr(wdma, VCMN + VCMN_INT_SRC, rd(wdma, VCMN + VCMN_INT_SRC));
+	wr(csis, CSIS_INT_SRC0, rd(csis, CSIS_INT_SRC0));
+
+	/* Level 1: toggle VC0 WDMA disable -> enable + shadow update */
+	wr(wdma, DMA_CTRL, (rd(wdma, DMA_CTRL) & ~DMA_UPDT_PTR_EN) | DMA_ON);
+	delay_for_interval(1, NSEC_PER_MSEC);
+	wr(wdma, DMA_CTRL, rd(wdma, DMA_CTRL) & ~DMA_FRAMEPTR_MASK);
+	for (uint32_t i = 0; i < 8; i++) {
+		wr(wdma, DMA_ADDR(i), (uint32_t)(buffer_pa + (uint64_t)(i % RING_SLOTS) * SLOT_BYTES));
+	}
+	wr(wdma, VCMN + VCMN_INT_SRC, rd(wdma, VCMN + VCMN_INT_SRC));
+	wr(wdma, DMA_CTRL, (rd(wdma, DMA_CTRL) & ~DMA_ON) | DMA_UPDT_PTR_EN);
+	wr(csis, CSIS_CMN_CTRL, rd(csis, CSIS_CMN_CTRL) | CMN_UPDATE_SHADOW);
+
+	/* Wait up to 80 ms (~2.4 frames) for DMA_FRM_END0 or ACTIVE_ENABLE=1 & ABORTED=0 */
+	bool ok = false;
+	for (unsigned ms = 0; ms < 80; ms++) {
+		uint32_t a = rd(wdma, DMA_ACT_CTRL);
+		if ((rd(wdma, VCMN + VCMN_INT_SRC) & DMA_FRM_END0) || ((a & ((1u << 16) | 1u)) == 1u)) {
+			ok = true;
+			break;
+		}
+		delay_for_interval(1, NSEC_PER_MSEC);
+	}
+
+	/* Level 2: pause sensor, full CSIS1 SW_RESET + phy_setup + WDMA re-arm, resume sensor */
+	if (!ok) {
+		level = 2;
+		(void)sensor_put(0x0100, 0x00, 1);
+		delay_for_interval(40, NSEC_PER_MSEC);
+		wr(cdma, CDMA_CTRL, rd(cdma, CDMA_CTRL) | 1u);
+		(void)wait_for(cdma, CDMA_CTRL, 1u, 0, 1000, false);
+		wr(cdma, CDMA_CTRL, rd(cdma, CDMA_CTRL) & ~1u);
+		if (link_setup()) {
+			phy_setup();
+			dma_common();
+			wr(wdma, DMA_CTRL, rd(wdma, DMA_CTRL) & ~DMA_FRAMEPTR_MASK);
+			for (uint32_t i = 0; i < 8; i++) {
+				wr(wdma, DMA_ADDR(i), (uint32_t)(buffer_pa + (uint64_t)(i % RING_SLOTS) * SLOT_BYTES));
+			}
+			wr(wdma, VCMN + VCMN_INT_SRC, rd(wdma, VCMN + VCMN_INT_SRC));
+			wr(wdma, DMA_CTRL, (rd(wdma, DMA_CTRL) & ~DMA_ON) | DMA_UPDT_PTR_EN);
+			wr(csis, CSIS_CMN_CTRL, rd(csis, CSIS_CMN_CTRL) | CMN_UPDATE_SHADOW);
+			wr(csis, CSIS_CMN_CTRL, rd(csis, CSIS_CMN_CTRL) & ~CMN_PHY_SEL);
+			wr(csis, CSIS_PHY_CMN_CTRL, rd(csis, CSIS_PHY_CMN_CTRL) | PHY_ENABLE_CLK);
+			wr(csis, CSIS_CMN_CTRL, rd(csis, CSIS_CMN_CTRL) & ~CMN_QCHANNEL_EN);
+			wr(csis, CSIS_CMN_CTRL, rd(csis, CSIS_CMN_CTRL) | CMN_CSI_EN);
+		}
+		(void)sensor_put(0x0100, 0x01, 1);
+		for (unsigned ms = 0; ms < 100; ms++) {
+			uint32_t a = rd(wdma, DMA_ACT_CTRL);
+			if ((rd(wdma, VCMN + VCMN_INT_SRC) & DMA_FRM_END0) || ((a & ((1u << 16) | 1u)) == 1u)) {
+				break;
+			}
+			delay_for_interval(1, NSEC_PER_MSEC);
+		}
+	}
+
+	last_act_ptr = -1;
+	last_returned_ptr = -1;
+	wdma_recoveries++;
+	say("exynos_camera: 7: WDMA recovered (L%u #%u; was ACT=%#x ISRC=%#x CSIS0=%#x -> ACT=%#x)\n",
+	    level, wdma_recoveries, was_act, was_isrc, was_csis0, rd(wdma, DMA_ACT_CTRL));
+}
+
 static int
 frame_wait(uint64_t until, uint32_t poll_us)
 {
+	uint32_t rec_tries = 0;
+
 	while (mach_absolute_time() < until) {
 		uint32_t src = rd(wdma, VCMN + VCMN_INT_SRC), ptr, src2, slot, fresh;
 
 		if (src & DMA_ERROR) {
 			wr(wdma, VCMN + VCMN_INT_SRC, DMA_ERROR);
 			dma_errors++;
+		}
+		if (is_8895) {
+			uint32_t act = rd(wdma, DMA_ACT_CTRL);
+			if ((src & (DMA_OVERLAP0 | DMA_ABORT_DONE)) || (act & (1u << 16)) || (last_act_ptr >= 0 && !(act & 1u))) {
+				wdma_recover_8895(act, src, rd(csis, CSIS_INT_SRC0));
+				uint32_t after = rd(wdma, DMA_ACT_CTRL);
+				if (++rec_tries >= 2 && ((after & (1u << 16)) || !(after & 1u))) {
+					return -1;
+				}
+				continue;
+			}
 		}
 		if ((src & (DMA_FRM_START0 | DMA_FRM_END0)) == DMA_FRM_START0) {
 			wr(wdma, VCMN + VCMN_INT_SRC, DMA_FRM_START0);
@@ -2011,24 +2360,29 @@ frame_wait(uint64_t until, uint32_t poll_us)
 					    "fill shows slots %#x new\n", ring_checks, ptr, src, src2, slot, fresh);
 				}
 			}
+			frm_end_hits++;
 			return (int)slot;
 		}
 		if (last_act_ptr >= 0) {
-			uint32_t cur_ptr = (rd(wdma, DMA_ACT_CTRL) >> 2) & 7;
-			if (cur_ptr != (uint32_t)last_act_ptr) {
-				static bool fallback_logged;
-				uint32_t done_ptr = (cur_ptr + 7) & 7;
-				uint32_t prev_ptr = (uint32_t)last_act_ptr;
-				last_act_ptr = (int)cur_ptr;
-				if (!fallback_logged) {
-					fallback_logged = true;
-					say("exynos_camera: 7: DMA_FRM_END0 missed, using ACT_CTRL (%u -> %u, INT_SRC %#x, INT_MASK %#x, CSIS_INT %#x)\n",
-					    prev_ptr, cur_ptr, src, rd(wdma, VCMN + VCMN_INT_MASK), rd(csis, CSIS_INT_SRC0));
-				}
-				/* Skip only if DMA_FRM_END0 already returned this done_ptr */
-				if ((int)done_ptr != last_returned_ptr) {
-					last_returned_ptr = (int)done_ptr;
-					return (int)((done_ptr + slot_fix) % RING_SLOTS);
+			uint32_t act = rd(wdma, DMA_ACT_CTRL);
+			if (!is_8895 || ((act & ((1u << 16) | 1u)) == 1u)) {
+				uint32_t cur_ptr = (act >> 2) & 7;
+				if (cur_ptr != (uint32_t)last_act_ptr) {
+					static bool fallback_logged;
+					uint32_t done_ptr = (cur_ptr + 7) & 7;
+					uint32_t prev_ptr = (uint32_t)last_act_ptr;
+					last_act_ptr = (int)cur_ptr;
+					if (!fallback_logged) {
+						fallback_logged = true;
+						say("exynos_camera: 7: DMA_FRM_END0 missed, using ACT_CTRL (%u -> %u, INT_SRC %#x, INT_MASK %#x, CSIS_INT %#x)\n",
+						    prev_ptr, cur_ptr, src, rd(wdma, VCMN + VCMN_INT_MASK), rd(csis, CSIS_INT_SRC0));
+					}
+					/* Skip only if DMA_FRM_END0 already returned this done_ptr */
+					if ((int)done_ptr != last_returned_ptr) {
+						last_returned_ptr = (int)done_ptr;
+						act_ptr_hits++;
+						return (int)((done_ptr + slot_fix) % RING_SLOTS);
+					}
 				}
 			}
 		}
@@ -2143,12 +2497,14 @@ static volatile uint32_t stream_live;   /* cam_s9=7: the stream's thread owns th
 static volatile uint32_t stream_done;   /* ... and has put it all down again */
 static uint32_t shot_n, shot_pattern, n_camshots;
 static bool shots_enabled;              /* cam_s9=6 */
+static int stream_want;                 /* wakeup channel for on-demand stream_loop() */
 
 /* On the way back to the loader (a panic's too): everything this run switched on, off again, the DMA first. */
 void
 hakios_exynos_camera_quiesce(void)
 {
 	shots_closed = 1;
+	wakeup(&stream_want);
 	if (stream_live && !stream_done) {
 		/* the stream's thread puts the camera down itself when it sees the end (it polls every millisecond) */
 		for (uint32_t i = 0; i < 20000 && !__atomic_load_n(&stream_done, __ATOMIC_ACQUIRE); i++) {
@@ -2190,6 +2546,11 @@ map_blocks(void)
 		say("exynos_camera: 1: a block could not be mapped\n");
 		peric0 = 0;
 		return false;
+	}
+	if (is_8895) {
+		(void)hakios_hsi2c_map(&af_bus, say);
+		(void)hakios_hsi2c_map(&tele_sensor_bus, say);
+		(void)hakios_hsi2c_map(&tele_af_bus, say);
 	}
 	return true;
 }
@@ -2297,12 +2658,209 @@ bus_scan(void)
 	return false;
 }
 
+static uint32_t
+ak7372_write(uint8_t reg, uint8_t val)
+{
+	uint8_t buf[2] = { reg, val };
+
+	return hakios_hsi2c_message(cur_af_bus, cur_af_addr, false, buf, 2, true);
+}
+
+static uint32_t
+ak7372_set_pos(uint32_t pos10)
+{
+	uint32_t ak, err;
+
+	if (pos10 > 768u) {
+		pos10 = 768u;
+	}
+	ak = (pos10 * 511u + 384u) / 768u;
+	if (ak > 511u) {
+		ak = 511u;
+	}
+	err = ak7372_write(0x00, (uint8_t)((ak & 0x1ffu) >> 1));
+	if (err == 0) {
+		err = ak7372_write(0x01, (uint8_t)((ak & 1u) << 7));
+	}
+	return err;
+}
+
+static void
+ak7372_init(void)
+{
+	uint8_t pid = 0;
+	uint32_t err;
+
+	if (!is_8895 || cur_af_bus->regs == 0) {
+		return;
+	}
+	hakios_hsi2c_power(cur_af_bus);
+	hakios_hsi2c_reset(cur_af_bus);
+	err = hakios_hsi2c_read_reg(cur_af_bus, cur_af_addr, 0x03, &pid, 1);
+	if (err != 0) {
+		say("exynos_camera: 2: AK737x AF actuator not found at 0x%x (%x)\n", cur_af_addr, err);
+		return;
+	}
+	if (af_pos > 768u) {
+		af_pos = 180;
+	}
+	if (ak7372_set_pos(af_pos) != 0 || ak7372_write(0x02, 0x00) != 0) {
+		say("exynos_camera: 2: AK737x AF actuator init failed (%x)\n", cur_af_bus->last_error);
+		return;
+	}
+	af_ready = true;
+	say("exynos_camera: 2: AK737x AF actuator active (addr %#x ID %#x, init pos %u/768)\n", cur_af_addr, pid, af_pos);
+}
+
+static const uint32_t tele_ois_idxs[3] = { R_OIS_VDD18, R_OIS_VM, R_OIS_VDD28 };
+static uint8_t tele_ois_found[3];
+static bool tele_ois_mine[3];
+static uint32_t tele_cis0_gate_found, tele_cis0_mux_found, tele_cis0_div_found, tele_cis0_qch_found;
+static bool tele_clock_mine;
+
+static void
+tele_power_down(void)
+{
+	if (!powered) {
+		return;
+	}
+	pin_out(peric1 + 0x0A0, 0, false); /* gpk0-0 MCLK0 */
+	pin_out(peric1 + 0x040, 2, false); /* gpc1-2 reset */
+	pin_out(peric1 + 0x040, 0, false); /* gpc1-0 ois_reset */
+	for (uint32_t p = 4; p < 8; p++) {
+		pin_function(peric1 + 0x060, p, 0); /* gpc2-4..7 inputs */
+	}
+	pin_out(peric1 + 0x040, 3, false); /* gpc1-3 cam_2p8_en */
+	pin_out(peric1 + 0x0E0, 3, false); /* gpe6-3 cam_1p0_en */
+	pin_out(peric0 + 0x0C0, 0, false); /* gpf1-0 cam_af_2p8_en */
+	spin_us(1000);
+	pin_out(peric0 + 0x0A0, 7, false); /* gpe7-7 camio_1p8_en */
+	for (int i = 2; i >= 0; i--) {
+		uint32_t idx = tele_ois_idxs[i];
+		if (tele_ois_mine[i]) {
+			bool was_broken = broken;
+			broken = false;
+			if (pmic_put(rear_ldos[idx].reg, rear_ldos[idx].vsel, rear_ldos[idx].name)) {
+				tele_ois_mine[i] = false;
+			}
+			broken = broken || was_broken;
+		}
+	}
+	buck2_off();
+	if (tele_clock_mine) {
+		wr(cmu_top, 0x202C, tele_cis0_gate_found);
+		wr(cmu_top, 0x3004, tele_cis0_qch_found);
+		wr(cmu_top, 0x1824, tele_cis0_div_found);
+		wr(cmu_top, 0x1024, tele_cis0_mux_found);
+		tele_clock_mine = false;
+	}
+	powered = false;
+	af_ready = false;
+	say("exynos_camera: rear S5K3M3 powered down cleanly\n");
+}
+
+static bool
+tele_sensor_up(void)
+{
+	uint8_t model[2] = { 0 }, rev = 0;
+
+	for (uint32_t i = 0; i < 3; i++) {
+		uint32_t idx = tele_ois_idxs[i];
+		if (pmic_get(rear_ldos[idx].reg, &tele_ois_found[i]) != 0) {
+			say("exynos_camera: 2: %s read failed (%x)\n", rear_ldos[idx].name, pmic_bus.last_error);
+			return false;
+		}
+		if ((tele_ois_found[i] & LDO_ON) && (tele_ois_found[i] & LDO_VSEL) != rear_ldos[idx].vsel) {
+			say("exynos_camera: 2: %s on at %#x; aborting\n", rear_ldos[idx].name, tele_ois_found[i]);
+			return false;
+		}
+	}
+	if ((b2ctrl1_found & BUCK_ON) != 0 && ((b2ctrl1_found & BUCK_ON) != BUCK_ON || b2ctrl2_found != BUCK2_VSEL)) {
+		say("exynos_camera: 2: BUCK2 on at %#x/%#x; aborting\n", b2ctrl1_found, b2ctrl2_found);
+		return false;
+	}
+	say("exynos_camera: 2: rear S5K3M3 power-up (hsi2c_3 / hsi2c_4 -> CSIS2)\n");
+	powered = true;
+	tele_cis0_gate_found = rd(cmu_top, 0x202C);
+	tele_cis0_mux_found = rd(cmu_top, 0x1024);
+	tele_cis0_div_found = rd(cmu_top, 0x1824);
+	tele_cis0_qch_found = rd(cmu_top, 0x3004);
+	if ((tele_cis0_mux_found & 1u) != 0 || (tele_cis0_div_found & 0x1fu) != 0) {
+		wr(cmu_top, 0x1024, tele_cis0_mux_found & ~1u);
+		wr(cmu_top, 0x1824, tele_cis0_div_found & ~0x1fu);
+	}
+	wr(cmu_top, 0x3004, tele_cis0_qch_found | 3u);
+	wr(cmu_top, 0x202C, tele_cis0_gate_found | GATE_MANUAL | GATE_ON);
+	tele_clock_mine = true;
+
+	pin_out(peric1 + 0x040, 2, false);
+	pin_out(peric1 + 0x040, 0, false);
+	pin_out(peric1 + 0x0A0, 0, false);
+	pin_out(peric1 + 0x040, 3, false);
+	pin_out(peric1 + 0x0E0, 3, false);
+	pin_out(peric0 + 0x0C0, 0, false);
+	pin_out(peric0 + 0x0A0, 7, false);
+
+	pin_out(peric1 + 0x040, 3, true); /* gpc1-3 cam_2p8_en */
+	pin_out(peric1 + 0x0E0, 3, true); /* gpe6-3 cam_1p0_en */
+	pin_out(peric0 + 0x0C0, 0, true); /* gpf1-0 cam_af_2p8_en */
+	delay_for_interval(2, NSEC_PER_MSEC);
+	if (!buck2_on()) {
+		tele_power_down();
+		return false;
+	}
+	spin_us(200);
+	for (uint32_t i = 0; i < 3; i++) {
+		uint32_t idx = tele_ois_idxs[i];
+		if (!(tele_ois_found[i] & LDO_ON)) {
+			if ((tele_ois_found[i] & LDO_VSEL) != rear_ldos[idx].vsel &&
+			    !pmic_put(rear_ldos[idx].reg, rear_ldos[idx].vsel, rear_ldos[idx].name)) {
+				tele_power_down();
+				return false;
+			}
+			tele_ois_mine[i] = true;
+			if (!pmic_put(rear_ldos[idx].reg, (uint8_t)(LDO_ON | rear_ldos[idx].vsel), rear_ldos[idx].name)) {
+				tele_power_down();
+				return false;
+			}
+			spin_us(200);
+		}
+	}
+	pin_out(peric0 + 0x0A0, 7, true); /* gpe7-7 camio_1p8_en */
+	spin_us(100);
+	hakios_hsi2c_power(&tele_sensor_bus);
+	hakios_hsi2c_reset(&tele_sensor_bus);
+	hakios_hsi2c_power(&tele_af_bus);
+	hakios_hsi2c_reset(&tele_af_bus);
+	spin_us(10);
+	pin_function(peric1 + 0x0A0, 0, 2); /* gpk0-0 MCLK0 */
+	delay_for_interval(2, NSEC_PER_MSEC);
+	pin_out(peric1 + 0x040, 2, true); /* gpc1-2 reset */
+	delay_for_interval(8, NSEC_PER_MSEC);
+	pin_out(peric1 + 0x040, 0, true); /* gpc1-0 ois_reset */
+	delay_for_interval(10, NSEC_PER_MSEC);
+
+	if (sensor_get(0x0000, model, 2) != 0) {
+		say("exynos_camera: 2: rear S5K3M3 did not answer at %#x (%x)\n", cur_sensor_addr, cur_sensor_bus->last_error);
+		tele_power_down();
+		return false;
+	}
+	(void)sensor_get(0x0002, &rev, 1);
+	say("exynos_camera: 2: REAR S5K3M3 ANSWERS: model ID %#06x, rev %#x\n", (model[0] << 8) | model[1], rev);
+	ak7372_init();
+	return true;
+}
+
 /* step 2: the front camera's power-up in Android's order, and its ID read; false (and powered down) if it does not answer */
 static bool
 sensor_up(void)
 {
 	uint8_t model[2] = { 0 }, revision = 0, frames = 0, mode = 0;
 	uint32_t error;
+
+	if (is_8895 && active_sensor == 1) {
+		return tele_sensor_up();
+	}
 
 	for (uint32_t i = 0; i < NLDOS; i++) {
 		if (ldos[i].switched && (found[i] & LDO_ON) && (found[i] & LDO_VSEL) != ldos[i].vsel) {
@@ -2361,6 +2919,7 @@ sensor_up(void)
 	(void)sensor_get(0x0100, &mode, 1);
 	say("exynos_camera: 2: THE SENSOR ANSWERS: model ID %#06x, revision %#x, frame count %u, mode_select %#x "
 	    "(0: standby)\n", (model[0] << 8) | model[1], revision, frames, mode);
+	ak7372_init();
 	return true;
 }
 
@@ -2371,7 +2930,11 @@ all_down(void)
 	dma_stop();
 	stream_stop();
 	if (powered) {
-		power_down();
+		if (is_8895 && active_sensor == 1) {
+			tele_power_down();
+		} else {
+			power_down();
+		}
 	}
 	isp_down();
 	if (buffer != 0 && (dma_on || pattern_on || !dma_quiet())) {
@@ -2396,10 +2959,10 @@ all_down(void)
  * [9:0], 3264 bytes a line. The front camera's picture comes out as the sensor sees it (mirrored): no flip is made here.
  */
 static const char *const bayer_name[4] = { "RGGB", "GRBG", "GBRG", "BGGR" };
-static uint16_t rows[3][FRAME_W];               /* three lines of the frame, the black level off */
+static uint16_t rows[3][MAX_FRAME_W];           /* three lines of the frame, the black level off */
 static int32_t row_of[3] = { -1, -1, -1 };
-static uint8_t raw_line[LINE_BYTES];            /* a line copied out of the uncached mapping */
-static uint8_t out_row[FRAME_W * 3];
+static uint8_t raw_line[MAX_FRAME_W * 2];       /* a line copied out of the uncached mapping */
+static uint8_t out_row[MAX_FRAME_W * 3];
 static uint8_t gamma_lut[4096];
 static uint32_t cam_sat = 140;
 
@@ -2476,7 +3039,7 @@ gamma_make(void)
 static bool
 picture(uint32_t n, uint32_t *wp, uint32_t *hp)
 {
-	const uint8_t *place = bayer_place[cam_bayer & 3];
+	const uint8_t *place = bayer_place[cur_bayer & 3];
 	uint32_t stride = cam_stride, w = FRAME_W / n, h = FRAME_H / n, k[3];
 	uint8_t *out = (uint8_t *)(buffer + RGB_OFF);
 	struct meter m;
@@ -2543,7 +3106,7 @@ picture(uint32_t n, uint32_t *wp, uint32_t *hp)
 	t1 = mach_absolute_time();
 	say("exynos_camera: camshot: RAW10 %s at a stride of %u (%u bytes written); the meter's means less the black level "
 	    "R %u G %u B %u of %u (aim %u, %u per mille clipped); gains R %u.%02u G %u.%02u B %u.%02u; saturation %u %%; "
-	    "%u x %u RGB (N = %u: every Nth pixel of the demosaic), made in %llu ms\n", bayer_name[cam_bayer & 3], stride,
+	    "%u x %u RGB (N = %u: every Nth pixel of the demosaic), made in %llu ms\n", bayer_name[cur_bayer & 3], stride,
 	    frame_last, m.mean[0], m.mean[1], m.mean[2], 1023 - BLACK_LEVEL, AE_AIM, m.clipped, k[0] / 256,
 	    k[0] % 256 * 100 / 256, k[1] / 256, k[1] % 256 * 100 / 256, k[2] / 256, k[2] % 256 * 100 / 256, cam_sat, w, h,
 	    n, absolutetime_ms(t1 - t0));
@@ -2573,7 +3136,7 @@ shot_send(uint32_t n, bool pattern)
 {
 	uint32_t w = 0, h = 0;
 
-	if (!picture(n, &w, &h)) {
+	if ((uint64_t)RGB_OFF + RGB_BYTES > MEM_BYTES || !picture(n, &w, &h)) {
 		return;
 	}
 	if (hakios_usb_picture(buffer + RGB_OFF, w, h, pattern ? "the test pattern" : "the front camera") != 0) {
@@ -2650,6 +3213,7 @@ hakios_exynos_camera_shot(uint32_t n, int pattern)
 	shot_n = n;
 	shot_pattern = pattern ? 1 : 0;
 	__atomic_store_n(&shot_asked, 1, __ATOMIC_RELEASE);
+	wakeup(&stream_want);
 	return NULL;
 }
 
@@ -2673,8 +3237,8 @@ hakios_exynos_camera_shot(uint32_t n, int pattern)
  * number asked for, so that a capture device that asks for its back camera gets these frames), HAKIOS_CAMERA_FOCUS
  * (no lens motor: taken, nothing done). EIO once the stream has failed.
  */
-#define RAW10_LINE              (FRAME_W * 5 / 4)       /* 2040 */
-#define LINE_NS                 26283                   /* 10608 clocks of 403.6 MHz */
+#define RAW10_LINE              (FRAME_W * 5 / 4)
+#define LINE_NS                 cam_line_ns
 
 static LCK_GRP_DECLARE(s9cam_grp, "hakios-exynos-camera");
 static LCK_MTX_DECLARE(s9cam_lock, &s9cam_grp);       /* the ring's frames' numbers and the commands */
@@ -2682,18 +3246,21 @@ static LCK_MTX_DECLARE(s9read_lock, &s9cam_grp);      /* a reader's copy (the li
 static struct {
 	uint64_t sequence, time;
 	uint32_t lines, again, dgain;
-} slot_info[RING_SLOTS];
+} slot_info[MAX_RING_SLOTS];
 static uint64_t stream_newest;          /* the newest frame's number (0: none yet) */
 static int32_t stream_newest_slot = -1;
 static uint64_t stream_given;           /* the newest frame read */
 static bool stream_running, stream_failed;
+static uint32_t cam_ondemand;
+static uint32_t stream_opens;
+static uint64_t stream_last_activity;
 static uint32_t asked_sensor = 2;       /* the frames' "sensor": 2, the front camera, unless asked for another */
-static uint32_t manual_lines, manual_again;
+static uint32_t manual_lines, manual_again, manual_fll;
 static bool manual, manual_pending;
 static uint64_t manual_until;            /* the reader's exposure holds until then: two seconds after its last */
 static uint32_t stream_readers;
-static uint8_t packed[RAW10_LINE];
-static uint8_t cached_frame[FRAME_H * LINE_BYTES] __attribute__((aligned(64)));  /* a slot copied out of the uncached ring */
+static vm_offset_t packed_buf;
+static vm_size_t packed_buf_size;
 static uint64_t read_copy_ns, read_pack_ns;
 static vm_offset_t buffer_rd;           /* the ring again, write-back cached, for read() */
 static bool buffer_rd_tried;
@@ -2702,12 +3269,27 @@ static uint32_t read_count;
 static int
 s9dev_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
 {
-	return stream_failed ? EIO : 0;
+	lck_mtx_lock(&s9cam_lock);
+	if (stream_failed) {
+		lck_mtx_unlock(&s9cam_lock);
+		return EIO;
+	}
+	stream_opens++;
+	stream_last_activity = mach_absolute_time();
+	lck_mtx_unlock(&s9cam_lock);
+	wakeup(&stream_want);
+	return 0;
 }
 
 static int
 s9dev_close(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
 {
+	lck_mtx_lock(&s9cam_lock);
+	if (stream_opens > 0) {
+		stream_opens--;
+	}
+	lck_mtx_unlock(&s9cam_lock);
+	wakeup(&stream_want);
 	return 0;
 }
 
@@ -2715,16 +3297,21 @@ static int
 s9dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 {
 	struct hakios_camera_frame f;
-	uint64_t since = mach_absolute_time(), second;
+	uint64_t since = mach_absolute_time(), second, wait_limit;
 	int32_t slot;
 	int error = 0;
 
 	nanoseconds_to_absolutetime(NSEC_PER_SEC, &second);
 	lck_mtx_lock(&s9cam_lock);
+	stream_last_activity = since;
+	if (!stream_running) {
+		wakeup(&stream_want);
+	}
 	while (!stream_failed && (stream_newest_slot < 0 || stream_newest <= stream_given)) {
 		struct timespec ts = { 0, 100 * NSEC_PER_MSEC };
 
-		if (mach_absolute_time() - since > second) {
+		wait_limit = stream_running ? second : 3 * second;
+		if (mach_absolute_time() - since > wait_limit) {
 			lck_mtx_unlock(&s9cam_lock);
 			return EAGAIN;
 		}
@@ -2745,9 +3332,9 @@ s9dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	f.header_bytes = sizeof(f);
 	f.width = FRAME_W;
 	f.height = FRAME_H;
-	f.stride = RAW10_LINE;
-	f.format = 1;
-	f.bayer = cam_bayer & 3;
+	f.stride = is_8895 ? LINE_BYTES : RAW10_LINE;
+	f.format = is_8895 ? 2 : 1;
+	f.bayer = cur_bayer & 3;
 	f.black = BLACK_LEVEL;
 	f.sequence = slot_info[slot].sequence;
 	f.time = slot_info[slot].time;
@@ -2756,20 +3343,22 @@ s9dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	f.gain = slot_info[slot].again * slot_info[slot].dgain / 0x100;
 	f.gain_unity = 0x20;
 	f.gain_max = again_max;
-	f.frame_lines = MODE_LINES;
+	f.frame_lines = ae_fll;
 	f.frame_lines_min = MODE_LINES;
-	f.frame_lines_max = MODE_LINES;
+	f.frame_lines_max = MODE_LINES + MODE_LINES / 2;
 	f.margin = MODE_MARGIN;
-	f.sensor = asked_sensor;
-	f.focus = HAKIOS_CAMERA_NO_FOCUS;
+	f.sensor = is_8895 ? active_sensor : asked_sensor;
+	f.focus = af_ready ? af_pos : HAKIOS_CAMERA_NO_FOCUS;
 	stream_readers++;
 	lck_mtx_unlock(&s9cam_lock);
 
 	error = uiomove((caddr_t)&f, (int)MIN((user_ssize_t)sizeof(f), uio_resid(uio)), uio);
+	if (error != 0 || uio_resid(uio) <= 0) {
+		goto out_read;
+	}
 	/*
-	 * The frame, packed a line at a time (one reader at a time: the line buffers are shared). The ring is a
-	 * write-combined mapping (uncached): reading it a few bytes at a time, as the packing did, took 60 ms. The slot
-	 * is now copied once, in whole lines, into ordinary memory, and packed from there.
+	 * Deliver zero-pack 16-bit RAW10 (format == 2) directly via a single uiomove from the
+	 * cache-invalidated ring slot on 8895, or pack MIPI RAW10 (format == 1) once into packed_buf.
 	 */
 	lck_mtx_lock(&s9read_lock);
 	uint64_t t0 = mach_absolute_time();
@@ -2779,33 +3368,59 @@ s9dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		buffer_rd = hakios_physmap_cached(buffer_pa, MEM_BYTES);
 		say("exynos_camera: 7: the ring read through a cached mapping: %s\n", buffer_rd != 0 ? "yes" : "no (the uncached one stays)");
 	}
+	vm_offset_t src_slot;
 	if (buffer_rd != 0) {
-		/* the DMA wrote this slot behind the cache: its lines are thrown away before they are read */
-		for (vm_offset_t a = buffer_rd + (uint64_t)slot * SLOT_BYTES, e = a + (uint64_t)FRAME_H * LINE_BYTES; a < e; a += 64) {
+		src_slot = buffer_rd + (uint64_t)slot * SLOT_BYTES;
+		for (vm_offset_t a = src_slot, e = a + (uint64_t)FRAME_H * LINE_BYTES; a < e; a += 64) {
 			__asm__ volatile ("dc civac, %0" : : "r" (a) : "memory");
 		}
 		__asm__ volatile ("dsb sy" : : : "memory");
-		memcpy(cached_frame, (const void *)(buffer_rd + (uint64_t)slot * SLOT_BYTES), (size_t)FRAME_H * LINE_BYTES);
 	} else {
-		memcpy(cached_frame, (const void *)(buffer + (uint64_t)slot * SLOT_BYTES), (size_t)FRAME_H * LINE_BYTES);
+		src_slot = buffer + (uint64_t)slot * SLOT_BYTES;
 	}
 	uint64_t t1 = mach_absolute_time();
 
-	for (uint32_t y = 0; error == 0 && y < FRAME_H && uio_resid(uio) > 0; y++) {
-		const uint64_t *src = (const uint64_t *)(cached_frame + (uint64_t)y * LINE_BYTES);
+	if (f.format == 2) {
+		uint32_t raw_bytes = FRAME_H * LINE_BYTES;
 
-		for (uint32_t x = 0, o = 0; x < FRAME_W; x += 4, o += 5) {
-			uint64_t w = src[x / 4];                /* four pixels of 16 bits */
-			uint32_t v0 = (uint32_t)w & 0x3ff, v1 = (uint32_t)(w >> 16) & 0x3ff, v2 = (uint32_t)(w >> 32) & 0x3ff,
-			    v3 = (uint32_t)(w >> 48) & 0x3ff;
+		error = uiomove((caddr_t)src_slot, (int)MIN((user_ssize_t)raw_bytes, uio_resid(uio)), uio);
+	} else {
+		uint32_t raw_line_len = RAW10_LINE;
+		uint32_t raw10_bytes = FRAME_H * raw_line_len;
 
-			packed[o] = (uint8_t)(v0 >> 2);
-			packed[o + 1] = (uint8_t)(v1 >> 2);
-			packed[o + 2] = (uint8_t)(v2 >> 2);
-			packed[o + 3] = (uint8_t)(v3 >> 2);
-			packed[o + 4] = (uint8_t)((v0 & 3) | ((v1 & 3) << 2) | ((v2 & 3) << 4) | ((v3 & 3) << 6));
+		if (packed_buf == 0 || packed_buf_size < raw10_bytes) {
+			vm_offset_t new_buf = 0;
+			vm_size_t new_sz = round_page(raw10_bytes);
+
+			if (kmem_alloc(kernel_map, &new_buf, new_sz, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS) {
+				if (packed_buf != 0) {
+					kmem_free(kernel_map, packed_buf, packed_buf_size);
+				}
+				packed_buf = new_buf;
+				packed_buf_size = new_sz;
+			} else {
+				lck_mtx_unlock(&s9read_lock);
+				error = ENOMEM;
+				goto out_read;
+			}
 		}
-		error = uiomove((caddr_t)packed, (int)MIN((user_ssize_t)RAW10_LINE, uio_resid(uio)), uio);
+		for (uint32_t y = 0; y < FRAME_H; y++) {
+			const uint64_t *src = (const uint64_t *)(src_slot + (uint64_t)y * LINE_BYTES);
+			uint8_t *dst = (uint8_t *)(packed_buf + (uint64_t)y * raw_line_len);
+
+			for (uint32_t x = 0, o = 0; x < FRAME_W; x += 4, o += 5) {
+				uint64_t w = src[x / 4];                /* four pixels of 16 bits */
+				uint32_t v0 = (uint32_t)w & 0x3ff, v1 = (uint32_t)(w >> 16) & 0x3ff, v2 = (uint32_t)(w >> 32) & 0x3ff,
+				    v3 = (uint32_t)(w >> 48) & 0x3ff;
+
+				dst[o] = (uint8_t)(v0 >> 2);
+				dst[o + 1] = (uint8_t)(v1 >> 2);
+				dst[o + 2] = (uint8_t)(v2 >> 2);
+				dst[o + 3] = (uint8_t)(v3 >> 2);
+				dst[o + 4] = (uint8_t)((v0 & 3) | ((v1 & 3) << 2) | ((v2 & 3) << 4) | ((v3 & 3) << 6));
+			}
+		}
+		error = uiomove((caddr_t)packed_buf, (int)MIN((user_ssize_t)raw10_bytes, uio_resid(uio)), uio);
 	}
 	uint64_t t2 = mach_absolute_time();
 
@@ -2816,12 +3431,13 @@ s9dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 
 		absolutetime_to_nanoseconds(read_copy_ns / read_count, &c);
 		absolutetime_to_nanoseconds(read_pack_ns / read_count, &k);
-		say("exynos_camera: 7: a read takes %llu us to copy the slot out of the uncached ring, %llu us to pack and hand it over\n",
-		    c / 1000, k / 1000);
+		say("exynos_camera: 7: a read takes %llu us to cache-inv, %llu us to %s\n",
+		    c / 1000, k / 1000, f.format == 2 ? "uiomove" : "pack+uiomove");
 		read_count = 0;
 		read_copy_ns = read_pack_ns = 0;
 	}
 	lck_mtx_unlock(&s9read_lock);
+out_read:
 	lck_mtx_lock(&s9cam_lock);
 	stream_readers--;
 	lck_mtx_unlock(&s9cam_lock);
@@ -2838,6 +3454,7 @@ s9dev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		return EINVAL;
 	}
 	lck_mtx_lock(&s9cam_lock);
+	stream_last_activity = mach_absolute_time();
 	switch (c.command) {
 	case HAKIOS_CAMERA_EXPOSURE:
 		nanoseconds_to_absolutetime(2 * NSEC_PER_SEC, &manual_until);
@@ -2845,14 +3462,23 @@ s9dev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		manual = c.a != 0;
 		manual_lines = c.a;
 		manual_again = c.b;
+		manual_fll = c.c;
 		manual_pending = manual;
 		break;
 	case HAKIOS_CAMERA_SENSOR:
 		if (c.a <= 3) {
 			asked_sensor = c.a;
+			if (is_8895 && (c.a == 1 || c.a == 2) && active_sensor != c.a) {
+				wakeup(&stream_want);
+			}
 		}
 		break;
 	case HAKIOS_CAMERA_FOCUS:
+		if (af_ready) {
+			af_target = c.a > 768u ? 768u : c.a;
+			af_pending = true;
+		}
+		break;
 	case HAKIOS_CAMERA_KEEP:
 		break;
 	default:
@@ -2881,110 +3507,279 @@ s9dev_make(void)
 	say("exynos_camera: 7: /dev/hakios-camera made (major %d): the frames as the POCO's driver gives them\n", major);
 }
 
+static void
+apply_sensor_config(uint32_t sens)
+{
+	active_sensor = sens;
+	if (is_8895 && sens == 1) {
+		cur_sensor_bus = &tele_sensor_bus;
+		cur_sensor_addr = 0x2D;
+		cur_af_bus = &tele_af_bus;
+		cur_af_addr = 0x0F;
+		cur_lanes = 4;
+		cur_iso_off = 0x0710;
+		cur_dphy_reset_bit = (1u << 1);
+		frame_w = 2016;
+		frame_h = 1512;
+		line_bytes = frame_w * 2;
+		ring_slots = 2;
+		slot_bytes = (8u << 20);
+		mode_lines = 0x0667;
+		cam_line_ns = 20338;
+		hssettle_8895 = 12;
+		cur_flip = rear_flip;
+		cur_bayer = rear_bayer;
+		cur_exp = rear_exp;
+		cur_gain = rear_gain;
+	} else {
+		cur_sensor_bus = &sensor_bus;
+		cur_sensor_addr = sensor_addr;
+		cur_af_bus = &af_bus;
+		cur_af_addr = AF_ADDR;
+		cur_lanes = 2;
+		cur_iso_off = PMU_DPHY_ISO_CSIS1;
+		cur_dphy_reset_bit = DPHY_RESET_CSIS1;
+		if (cam_full) {
+			frame_w = 3264;
+			frame_h = 2448;
+			line_bytes = frame_w * 2;
+			ring_slots = 2;
+			slot_bytes = (16u << 20);
+			mode_lines = 0x0A5C;
+			cam_line_ns = 12569;
+			hssettle_8895 = 15;
+		} else {
+			frame_w = 1632;
+			frame_h = 1224;
+			line_bytes = frame_w * 2;
+			ring_slots = 4;
+			slot_bytes = (4u << 20);
+			mode_lines = 0x04F2;
+			cam_line_ns = 26283;
+			hssettle_8895 = 7;
+		}
+		cur_flip = front_flip;
+		cur_bayer = front_bayer;
+		cur_exp = front_exp;
+		cur_gain = front_gain;
+	}
+}
+
 /* the stream, until the run ends (or it fails) */
 static void
 stream_loop(void)
 {
-	uint64_t start, until, wait, log_at, ten, frm_base, frm_last = 0, frm_now;
+	uint64_t start, until, wait, idle_limit, log_at, ten, frm_base, frm_last = 0, frm_now = 0, frm_base_total = 0;
 	uint64_t log_frames = 0, seen = 0, lost = 0, next_meter = 4;
-	uint32_t timeouts = 0;
+	uint32_t timeouts = 0, restarts = 0;
 	struct meter m = { { 0, 0, 0 }, 0, 0 };
 	int slot;
 
-	say("exynos_camera: 7: THE STREAM: the front camera up, 1632 x 1224 RAW10 at 30 frames a second into the ring "
-	    "(%u slots of 4 MB at %#llx), the auto-exposure %s\n", RING_SLOTS, MEM_PA, cam_ae ? "on" : "off");
-	if (!sensor_up() || !isp_up() || mmu_translating()) {
-		goto failed;
-	}
-	phy_on();
-	if (!buffer_get() || !mode_load() || !stream_start()) {
-		goto failed;
-	}
-	frm_base = rd(csis, CSIS_FRM_CNT_CH0);
-	start = log_at = mach_absolute_time();
+	say("exynos_camera: 7: the stream: %s camera up, %u x %u RAW10 at 30 frames a second into the ring "
+	    "(%u slots of %u MB at %#llx; flip %u, %s), the auto-exposure %s\n",
+	    active_sensor == 1 ? "rear" : "front", FRAME_W, FRAME_H, RING_SLOTS,
+	    SLOT_BYTES >> 20, MEM_PA, cur_flip, bayer_name[cur_bayer & 3], cam_ae ? "on" : "off");
 	nanoseconds_to_absolutetime(300 * NSEC_PER_MSEC, &wait);
 	nanoseconds_to_absolutetime(10 * NSEC_PER_SEC, &ten);
-	log_at += ten;
-	lck_mtx_lock(&s9cam_lock);
-	stream_running = true;
-	lck_mtx_unlock(&s9cam_lock);
+	nanoseconds_to_absolutetime(3 * NSEC_PER_SEC, &idle_limit);
+	if (cam_ondemand) {
+		say("exynos_camera: 7: on-demand mode: camera powered down until /dev/hakios-camera is opened\n");
+	}
 	while (!shots_closed) {
-		until = mach_absolute_time() + wait;
-		slot = frame_wait(until, 1000);
-		if (slot < 0) {
-			say("exynos_camera: 7: no frame end in 300 ms (CSIS1 INT_SRC0 %#x, FRM_CNT_CH0 %u; WDMA ACT_CTRL %#x, INT_SRC %#x, INT_MASK %#x)\n",
-			    rd(csis, CSIS_INT_SRC0), rd(csis, CSIS_FRM_CNT_CH0), rd(wdma, DMA_ACT_CTRL),
-			    rd(wdma, VCMN + VCMN_INT_SRC), rd(wdma, VCMN + VCMN_INT_MASK));
-			if (++timeouts >= 5) {
+		bool need_restart = false, want_sleep = false, want_switch = false;
+
+		if (cam_ondemand) {
+			lck_mtx_lock(&s9cam_lock);
+			while (!shots_closed && !__atomic_load_n(&shot_asked, __ATOMIC_ACQUIRE) &&
+			    (stream_opens == 0 || mach_absolute_time() - stream_last_activity >= idle_limit)) {
+				(void)msleep(&stream_want, &s9cam_lock, PZERO, "hakios-cam-idle", NULL);
+			}
+			if (is_8895 && (asked_sensor == 1 || asked_sensor == 2) && asked_sensor != active_sensor) {
+				apply_sensor_config(asked_sensor);
+			}
+			lck_mtx_unlock(&s9cam_lock);
+			if (shots_closed) {
 				break;
+			}
+		} else if (is_8895 && (asked_sensor == 1 || asked_sensor == 2) && asked_sensor != active_sensor) {
+			apply_sensor_config(asked_sensor);
+		}
+		last_act_ptr = -1;
+		last_returned_ptr = -1;
+		ring_written = 0;
+		ring_checks = 0;
+		slot_fix = 0;
+		sensor_broken = false;
+		if (!sensor_up() || !buffer_get() || !mode_load() || !isp_up() || mmu_translating()) {
+			goto failed;
+		}
+		phy_on();
+		if (!stream_start()) {
+			goto failed;
+		}
+		frm_base = rd(csis, CSIS_FRM_CNT_CH0);
+		frm_last = 0;
+		next_meter = 4;
+		timeouts = 0;
+		log_frames = frm_base_total;
+		start = mach_absolute_time();
+		log_at = start + ten;
+		lck_mtx_lock(&s9cam_lock);
+		stream_running = true;
+		lck_mtx_unlock(&s9cam_lock);
+		while (!shots_closed) {
+			if (is_8895) {
+				lck_mtx_lock(&s9cam_lock);
+				want_switch = (asked_sensor == 1 || asked_sensor == 2) && asked_sensor != active_sensor;
+				lck_mtx_unlock(&s9cam_lock);
+				if (want_switch) {
+					break;
+				}
+			}
+			if (cam_ondemand) {
+				lck_mtx_lock(&s9cam_lock);
+				want_sleep = (stream_opens == 0 || mach_absolute_time() - stream_last_activity >= idle_limit) &&
+				    !__atomic_load_n(&shot_asked, __ATOMIC_ACQUIRE);
+				lck_mtx_unlock(&s9cam_lock);
+				if (want_sleep) {
+					break;
+				}
+			}
+			until = mach_absolute_time() + wait;
+			slot = frame_wait(until, 1000);
+			if (slot < 0) {
+				say("exynos_camera: 7: no frame end in 300 ms (CSIS1 INT_SRC0 %#x, FRM_CNT_CH0 %u; WDMA ACT_CTRL %#x, INT_SRC %#x, INT_MASK %#x)\n",
+				    rd(csis, CSIS_INT_SRC0), rd(csis, CSIS_FRM_CNT_CH0), rd(wdma, DMA_ACT_CTRL),
+				    rd(wdma, VCMN + VCMN_INT_SRC), rd(wdma, VCMN + VCMN_INT_MASK));
+				if (++timeouts >= 3) {
+					need_restart = true;
+					break;
+				}
+				continue;
+			}
+			timeouts = 0;
+			{
+				uint64_t cur = (uint32_t)(rd(csis, CSIS_FRM_CNT_CH0) - (uint32_t)frm_base);
+
+				cur = cur <= frm_last ? frm_last + 1 : cur;
+				lost += cur - frm_last - 1;
+				frm_last = cur;
+				frm_now = frm_base_total + cur;
+			}
+			seen++;
+			lck_mtx_lock(&s9cam_lock);
+			slot_info[slot].sequence = frm_now;
+			slot_info[slot].time = mach_absolute_time();
+			slot_info[slot].lines = ae_lines;
+			slot_info[slot].again = ae_again;
+			slot_info[slot].dgain = ae_dgain;
+			stream_newest = frm_now;
+			stream_newest_slot = slot;
+			if (manual_pending) {
+				uint32_t l = manual_lines, a = manual_again, fll = manual_fll;
+
+				manual_pending = false;
+				lck_mtx_unlock(&s9cam_lock);
+				uint32_t fll_max = MODE_LINES + MODE_LINES / 2;
+
+				fll = fll < MODE_LINES ? MODE_LINES : (fll > fll_max ? fll_max : fll);
+				l = l < 2 ? 2 : (l > fll - MODE_MARGIN ? fll - MODE_MARGIN : l);
+				uint32_t d = 0x100;
+				if (a > again_max) {
+					d = (uint32_t)((uint64_t)a * 0x100 / again_max);
+					d = d > dgain_max ? dgain_max : d;
+					a = again_max;
+				} else if (a < again_min) {
+					a = again_min;
+				}
+				(void)exposure_put_fll(l, a, d, fll);
+			} else {
+				lck_mtx_unlock(&s9cam_lock);
+			}
+			lck_mtx_lock(&s9cam_lock);
+			if (af_pending) {
+				uint32_t t = af_target;
+
+				af_pending = false;
+				lck_mtx_unlock(&s9cam_lock);
+				if (ak7372_set_pos(t) == 0) {
+					lck_mtx_lock(&s9cam_lock);
+					af_pos = t;
+					lck_mtx_unlock(&s9cam_lock);
+				}
+			} else {
+				lck_mtx_unlock(&s9cam_lock);
+			}
+			wakeup(&stream_newest);
+			if (manual && mach_absolute_time() > manual_until) {
+				manual = false;         /* the reader that asked has gone quiet: the kernel's own exposure again */
+				say("exynos_camera: 7: no exposure asked for two seconds: the auto-exposure again\n");
+			}
+			if (cam_ae && !manual && frm_last >= next_meter) {
+				meter(buffer + (uint64_t)slot * SLOT_BYTES, &m);
+				next_meter = frm_last + (ae_step(&m, true) ? 6 : 3);
+			}
+			if (__atomic_load_n(&shot_asked, __ATOMIC_ACQUIRE)) {
+				if ((uint64_t)STILL_OFF + SLOT_BYTES <= MEM_BYTES) {
+					/* camshot: the newest frame out of the ring, then the picture from the still */
+					memcpy((void *)(buffer + STILL_OFF), (const void *)(buffer + (uint64_t)slot * SLOT_BYTES), SLOT_BYTES);
+					frame = buffer + STILL_OFF;
+					frame_last = FRAME_H * LINE_BYTES;
+					say("exynos_camera: camshot %u: frame %llu of the stream (slot %d; exposure %u lines, gain %#x, digital "
+					    "%#x)\n", ++n_camshots, frm_now, slot, ae_lines, ae_again, ae_dgain);
+					shot_send(shot_n, false);
+				} else {
+					say("exynos_camera: camshot %u skipped (8 MP ring fills %u MB)\n", ++n_camshots, MEM_BYTES >> 20);
+				}
+				__atomic_store_n(&shot_asked, 0, __ATOMIC_RELEASE);
+				__atomic_store_n(&shot_ready, 1, __ATOMIC_RELEASE);
+			}
+			if (mach_absolute_time() >= log_at) {
+				uint64_t ms = absolutetime_ms(mach_absolute_time() - start), frames = frm_now - log_frames;
+
+				say("exynos_camera: 7: the stream: frame %llu after %llu ms, %llu.%02llu frames a second over the last ten "
+				    "seconds; %llu seen, %llu lost (the thread busy), %u with the WDMA's FIFO error; exposure %u lines, gain "
+				    "%#x, digital %#x%s\n", frm_now, ms, frames / 10, frames * 10 % 100, seen, lost, dma_errors, ae_lines,
+				    ae_again, ae_dgain, manual ? " (asked)" : "");
+				log_frames = frm_now;
+				log_at += ten;
+			}
+		}
+		if ((want_sleep || want_switch) && !shots_closed) {
+			lck_mtx_lock(&s9cam_lock);
+			stream_running = false;
+			stream_newest_slot = -1;
+			while (stream_readers != 0) {
+				struct timespec ts = { 0, 10 * NSEC_PER_MSEC };
+
+				(void)msleep(&stream_readers, &s9cam_lock, PZERO, "hakios-camera", &ts);
+			}
+			uint32_t next_sens = asked_sensor;
+			lck_mtx_unlock(&s9cam_lock);
+			frm_base_total += frm_last;
+			restarts = 0;
+			all_down();
+			if (want_switch && (next_sens == 1 || next_sens == 2)) {
+				say("exynos_camera: 7: switching sensor %u -> %u (%s)\n",
+				    active_sensor, next_sens, next_sens == 1 ? "rear S5K3M3" : "front S5K3H1");
+				apply_sensor_config(next_sens);
+			} else {
+				say("exynos_camera: 7: camera idle -> powered down (total %llu frames)\n", frm_now);
 			}
 			continue;
 		}
-		timeouts = 0;
-		frm_now = (uint32_t)(rd(csis, CSIS_FRM_CNT_CH0) - (uint32_t)frm_base);
-		frm_now = frm_now <= frm_last ? frm_last + 1 : frm_now;
-		lost += frm_now - frm_last - 1;
-		frm_last = frm_now;
-		seen++;
-		lck_mtx_lock(&s9cam_lock);
-		slot_info[slot].sequence = frm_now;
-		slot_info[slot].time = mach_absolute_time();
-		slot_info[slot].lines = ae_lines;
-		slot_info[slot].again = ae_again;
-		slot_info[slot].dgain = ae_dgain;
-		stream_newest = frm_now;
-		stream_newest_slot = slot;
-		if (manual_pending) {
-			uint32_t l = manual_lines, a = manual_again;
-
-			manual_pending = false;
-			lck_mtx_unlock(&s9cam_lock);
-			l = l < 2 ? 2 : (l > MODE_LINES - MODE_MARGIN ? MODE_LINES - MODE_MARGIN : l);
-			a = a < again_min ? again_min : (a > again_max ? again_max : a);
-			(void)exposure_put(l, a, 0x100);
-		} else {
-			lck_mtx_unlock(&s9cam_lock);
+		if (!need_restart || shots_closed || ++restarts > 100) {
+			break;
 		}
-		wakeup(&stream_newest);
-		if (manual && mach_absolute_time() > manual_until) {
-			manual = false;         /* the reader that asked has gone quiet: the kernel's own exposure again */
-			say("exynos_camera: 7: no exposure asked for two seconds: the auto-exposure again\n");
+		frm_base_total += frm_last;
+		say("exynos_camera: 7: restarting stream after WDMA abort (#%u at frame %llu)\n", restarts, frm_now);
+		if (is_8895) {
+			pd_reset_next = true;
 		}
-		if (cam_ae && !manual && frm_now >= next_meter) {
-			meter(buffer + (uint64_t)slot * SLOT_BYTES, &m);
-			next_meter = frm_now + (ae_step(&m, true) ? 6 : 3);
-		}
-		if (__atomic_load_n(&shot_asked, __ATOMIC_ACQUIRE)) {
-			/* camshot: the newest frame out of the ring, then the picture from the still */
-			memcpy((void *)(buffer + STILL_OFF), (const void *)(buffer + (uint64_t)slot * SLOT_BYTES), SLOT_BYTES);
-			frame = buffer + STILL_OFF;
-			frame_last = FRAME_H * LINE_BYTES;
-			say("exynos_camera: camshot %u: frame %llu of the stream (slot %d; exposure %u lines, gain %#x, digital "
-			    "%#x)\n", ++n_camshots, frm_now, slot, ae_lines, ae_again, ae_dgain);
-			shot_send(shot_n, false);
-			__atomic_store_n(&shot_asked, 0, __ATOMIC_RELEASE);
-			__atomic_store_n(&shot_ready, 1, __ATOMIC_RELEASE);
-		}
-		if (mach_absolute_time() >= log_at) {
-			uint64_t ms = absolutetime_ms(mach_absolute_time() - start), frames = frm_now - log_frames;
-			uint8_t r_ms = 0xff, r_fc = 0xff;
-
-			(void)sensor_get(0x0100, &r_ms, 1);
-			(void)sensor_get(0x0005, &r_fc, 1);
-			meter(buffer + (uint64_t)slot * SLOT_BYTES, &m);
-
-			say("exynos_camera: 7: the stream: frame %llu after %llu ms, %llu.%02llu frames a second over the last ten "
-			    "seconds; %llu seen, %llu lost (the thread busy), %u with the WDMA's FIFO error; exposure %u lines, gain "
-			    "%#x, digital %#x%s; green %u (aim %u); S5K3H1: mode=%#x fc=%#x fll=%#x exp=%u again=%#x dgain=%#x tp=%#x\n",
-			    frm_now, ms, frames / 10, frames * 10 % 100, seen, lost,
-			    dma_errors, ae_lines, ae_again, ae_dgain, manual ? " (asked)" : "", m.mean[1], AE_AIM,
-			    r_ms, r_fc, sensor_get16(0x0340), sensor_get16(0x0202), sensor_get16(0x0204),
-			    sensor_get16(0x020E), sensor_get16(0x0600));
-			log_frames = frm_now;
-			log_at += ten;
-		}
+		all_down();
+		delay_for_interval(100, NSEC_PER_MSEC);
 	}
-	say("exynos_camera: 7: the stream ends: %llu frames, %llu seen, %llu lost, %u FIFO errors\n", frm_last, seen, lost,
+	say("exynos_camera: 7: the stream ends: %llu frames, %llu seen, %llu lost, %u FIFO errors\n", frm_now, seen, lost,
 	    dma_errors);
 failed:
 	all_down();
@@ -3027,6 +3822,1243 @@ shot_loop(void)
 	}
 }
 
+/* ---- SPI1 (0x109E0000) & S5C73C3 preprocessor loader ---- */
+
+static vm_offset_t spi1_base;
+
+static void
+spi1_init(void)
+{
+	if (spi1_base == 0) {
+		spi1_base = ml_io_map(0x109E0000UL, 0x1000);
+	}
+	/* CMU_PERIC1 is 0x10800000 (peric1 here is the GPIO block): SPI_CAM1's user mux (PLL_CON0 0x160 bit 4 =
+	 * CMU_TOP's clock), its two gates (0x2070 PCLK, 0x2074 SPI_EXT_CLK: bit 21 on, 20 manual) and Q-channel 0x3038 */
+	static vm_offset_t cmu_peric1;
+	if (cmu_peric1 == 0) {
+		cmu_peric1 = ml_io_map(0x10800000UL, 0x4000);
+	}
+	wr(cmu_top, 0x20D0, rd(cmu_top, 0x20D0) | GATE_MANUAL | GATE_ON);
+	wr(cmu_top, 0x10C4, rd(cmu_top, 0x10C4) & ~1u);
+	wr(cmu_top, 0x18CC, (rd(cmu_top, 0x18CC) & ~0xfu) | 1u); /* 26 MHz source / 2 */
+	if (cmu_peric1 != 0) {
+		wr(cmu_peric1, 0x160, rd(cmu_peric1, 0x160) | (1u << 4));
+		wr(cmu_peric1, 0x2070, rd(cmu_peric1, 0x2070) | GATE_MANUAL | GATE_ON);
+		wr(cmu_peric1, 0x2074, rd(cmu_peric1, 0x2074) | GATE_MANUAL | GATE_ON);
+		wr(cmu_peric1, 0x3038, rd(cmu_peric1, 0x3038) | 3u);
+	}
+
+	/* gpc3-4 (MOSI), gpc3-6 (MISO), gpc3-7 (CLK) -> fn 2; gpc3-5 (CS) -> output high */
+	pin_function(peric1 + 0x080, 4, 2);
+	pin_function(peric1 + 0x080, 6, 2);
+	pin_function(peric1 + 0x080, 7, 2);
+	pin_out(peric1 + 0x080, 5, true);
+}
+
+static void
+spi1_deinit(void)
+{
+	pin_out(peric1 + 0x080, 5, false);
+	pin_out(peric1 + 0x080, 4, false);
+	pin_out(peric1 + 0x080, 6, false);
+	pin_out(peric1 + 0x080, 7, false);
+}
+
+static bool
+spi1_xfer(const uint8_t *tx, uint8_t *rx, uint32_t len)
+{
+	if (spi1_base == 0 || len == 0) {
+		return false;
+	}
+	wr(spi1_base, 0x00, 1u << 5); /* SW_RST */
+	(void)wait_for(spi1_base, 0x00, 1u << 5, 0, 1000, false);
+	wr(spi1_base, 0x00, 0);
+	wr(spi1_base, 0x04, (1u << 8) | 1u); /* ENCLK | PSR=1 */
+	wr(spi1_base, 0x08, 0x3ffu << 19);   /* byte mode, TRAILCNT=0x3ff */
+	wr(spi1_base, 0x0C, 0u);             /* nSS active (manual): the master sends nothing while bit 0 is set */
+	wr(spi1_base, 0x28, 0);              /* SWAP_CFG = 0 */
+
+	pin_out(peric1 + 0x080, 5, false);
+	spin_us(1);
+	wr(spi1_base, 0x00, 3u); /* TXCH_ON | RXCH_ON */
+
+	uint32_t tx_i = 0, rx_i = 0, spins = 0;
+	while (tx_i < len) {
+		uint32_t st = rd(spi1_base, 0x14);
+		uint32_t tx_lvl = (st >> 6) & 0x1ffu;
+		uint32_t rx_lvl = (st >> 15) & 0x1ffu;
+		while (rx_lvl > 0 && rx_i < len) {
+			uint8_t b = (uint8_t)rd(spi1_base, 0x1C);
+			if (rx != NULL) {
+				rx[rx_i] = b;
+			}
+			rx_i++;
+			rx_lvl--;
+		}
+		if (tx_lvl < 48) {
+			wr(spi1_base, 0x18, tx ? tx[tx_i] : 0xffu);
+			tx_i++;
+			spins = 0;
+		} else if (++spins > 100000) {
+			break;
+		}
+	}
+	spins = 0;
+	if (rx == NULL) {
+		/* write only: wait for TX_DONE, then count it as sent (the RX FIFO is drained and dropped) */
+		while (!(rd(spi1_base, 0x14) & (1u << 25)) && ++spins < 200000) {
+			spin_us(1);
+		}
+		bool done = tx_i == len && (rd(spi1_base, 0x14) & (1u << 25)) != 0;
+		if (!done) {
+			say("exynos_camera: 73C3: spi1 write stalled: sent %u of %u, STATUS %#x CH_CFG %#x MODE_CFG %#x\n",
+			    tx_i, len, rd(spi1_base, 0x14), rd(spi1_base, 0x00), rd(spi1_base, 0x08));
+		}
+		wr(spi1_base, 0x00, 0);
+		pin_out(peric1 + 0x080, 5, true);
+		spin_us(1);
+		return done;
+	}
+	while (rx_i < len || !(rd(spi1_base, 0x14) & (1u << 25))) {
+		uint32_t st = rd(spi1_base, 0x14);
+		uint32_t rx_lvl = (st >> 15) & 0x1ffu;
+		while (rx_lvl > 0 && rx_i < len) {
+			uint8_t b = (uint8_t)rd(spi1_base, 0x1C);
+			if (rx != NULL) {
+				rx[rx_i] = b;
+			}
+			rx_i++;
+			rx_lvl--;
+		}
+		if (rx_i >= len && (st & (1u << 25))) {
+			break;
+		}
+		if (++spins > 200000) {
+			break;
+		}
+	}
+	wr(spi1_base, 0x00, 0);
+	pin_out(peric1 + 0x080, 5, true);
+	spin_us(1);
+	return rx_i == len;
+}
+
+static bool
+c73c3_spi_write16(uint16_t addr, uint16_t val)
+{
+	uint8_t tx[5] = { 0x02, (uint8_t)(addr >> 8), (uint8_t)addr, (uint8_t)(val >> 8), (uint8_t)val };
+	return spi1_xfer(tx, NULL, 5);
+}
+
+static bool
+c73c3_spi_read16(uint16_t addr, uint16_t *val)
+{
+	uint8_t tx[6] = { 0x03, (uint8_t)(addr >> 8), (uint8_t)addr, 0xff, 0xff, 0xff };
+	uint8_t rx[6] = { 0 };
+	if (!spi1_xfer(tx, rx, 6)) {
+		return false;
+	}
+	/* One-time dump of the raw bytes for the companion ID register: the vendor expects 0x73C3
+	 * from reg 0x0, so this tells us which of the dummy-cycle bytes carries the answer. */
+	static bool dumped;
+	if (!dumped && addr == 0) {
+		dumped = true;
+		say("exynos_camera: 73C3: raw read bytes %02x %02x %02x %02x %02x %02x\n",
+		    rx[0], rx[1], rx[2], rx[3], rx[4], rx[5]);
+	}
+	*val = ((uint16_t)rx[4] << 8) | rx[5];
+	return true;
+}
+
+/* fimc-is-companion_c3.c's fimc_is_comp_spi_burst_write(): each transfer is <write cmd><addr 6F12>
+ * followed by a burst_width of data; with the vendor's 256-byte frame the data per frame is 253 bytes
+ * and it is sent in 32-bit words. Our SPI FIFO is byte-wide, so write the same 256-byte frames; the wire
+ * bytes are identical. 32-bit vs 8-bit word size only changes how the Linux driver packs the FIFO. */
+static bool
+c73c3_spi_burst_write(const uint8_t *buf, uint32_t size)
+{
+	uint8_t tx[256];
+	uint32_t off = 0;
+
+	while (off < size) {
+		uint32_t n = size - off;
+		if (n > 253) {          /* 256-byte frame: 3 header + 253 data */
+			n = 253;
+		}
+		tx[0] = 0x02;
+		tx[1] = 0x6F;
+		tx[2] = 0x12;
+		memcpy(tx + 3, buf + off, n);
+		if (!spi1_xfer(tx, NULL, 3 + n)) {
+			return false;
+		}
+		off += n;
+	}
+	return true;
+}
+
+/* fimc-is-companion_c3.c's fimc_is_comp_get_crc(): the companion has a hardware CRC32 over its RAM.
+ * The firmware image carries its CRC in the last 4 bytes (0x86376024 little-endian for this build).
+ * If the SPI burst landed wrong, the CRC will not match and the firmware will never boot, so check
+ * before ARM Go and re-upload as the vendor does (retry_count = 3 there). */
+static bool
+c73c3_check_firmware_crc(void)
+{
+	uint16_t lo = 0xffff, hi = 0xffff;
+	uint32_t tries;
+	const uint32_t size = (uint32_t)sizeof(c73c3_fw_2l2_3h1) - 4;  /* CRC covers all but the last 4 bytes */
+	const uint16_t want_lo = 0x2460, want_hi = 0x3786;            /* stored CRC bytes 24 60 37 86, read big-endian */
+
+	(void)c73c3_spi_write16(0x6C0C, 0); /* CRC seed low */
+	(void)c73c3_spi_write16(0x6C0E, 0); /* CRC seed high */
+	(void)c73c3_spi_write16(0x6C04, 0); /* start = RAM 0x80000 (offset 0) */
+	(void)c73c3_spi_write16(0x6C06, 0);
+	(void)c73c3_spi_write16(0x6C08, (uint16_t)(size & 0xffff));
+	(void)c73c3_spi_write16(0x6C0A, (uint16_t)(size >> 16));
+	(void)c73c3_spi_write16(0x6C00, 1); /* enable */
+
+	for (tries = 0; tries < 1000; tries++) {
+		uint16_t done = 0;
+		(void)c73c3_spi_read16(0x6C14, &done);
+		if (done == 1) {
+			break;
+		}
+		/* fimc-is-companion_c3.c polls CRC_FINISH with a 1 ms sleep; a tight spin
+		 * never lets the companion's CRC engine finish. */
+		delay_for_interval(1, NSEC_PER_MSEC);
+	}
+	(void)c73c3_spi_write16(0x6C00, 0); /* stop */
+	(void)c73c3_spi_read16(0x6C0C, &lo);
+	(void)c73c3_spi_read16(0x6C0E, &hi);
+	say("exynos_camera: 73C3: firmware CRC %#06x%#06x (want %#06x%#06x, %s, %u tries)\n",
+	    hi, lo, want_hi, want_lo, (hi == want_hi && lo == want_lo) ? "ok" : "MISMATCH", tries);
+	return hi == want_hi && lo == want_lo;
+}
+
+static bool
+c73c3_load_firmware(void)
+{
+	/* fimc-is-companion_c3.c: read_ver() reads SPI reg 0x02, not 0x0000 (0x10A0 EVT0 / 0x10A1 EVT1). */
+	uint16_t ver0 = 0xffff, ver1 = 0xffff;
+
+	spi1_init();
+	if (spi1_base == 0) {
+		return false;
+	}
+	(void)c73c3_spi_read16(0x0000, &ver0);
+	(void)c73c3_spi_read16(0x02, &ver1);
+	say("exynos_camera: 73C3: pre-boot SPI reg 0x0000 = %#06x, version reg 0x02 = %#06x\n", ver0, ver1);
+
+	if (!c73c3_spi_write16(0x0008, 0x0001)) {
+		say("exynos_camera: 73C3: first SPI write failed\n");
+		return false;
+	}
+	delay_for_interval(1, NSEC_PER_MSEC);
+	if (!c73c3_spi_write16(0x6428, 0x0008) ||
+	    !c73c3_spi_write16(0x642A, 0x0000) ||
+	    !c73c3_spi_burst_write(c73c3_fw_2l2_3h1, (uint32_t)sizeof(c73c3_fw_2l2_3h1))) {
+		say("exynos_camera: 73C3: SPI firmware burst upload failed\n");
+		return false;
+	}
+	/* Diagnostic only: the CRC result tells us whether the burst landed; never gate ARM-Go on it,
+	 * as the companion's CRC engine answering is timing-sensitive and this only runs bring-up. */
+	(void)c73c3_check_firmware_crc();
+	(void)c73c3_spi_write16(0x6048, 0x0001); /* ARM Reset & Memory Remap */
+	(void)c73c3_spi_write16(0x6014, 0x0001); /* ARM Go */
+
+	/* The vendor waits 1 ms, but this firmware only writes its signature between 80 ms and the
+	 * stream-on point. Sample out to 400 ms to catch the boot. */
+	static const uint32_t sample_ms[] = { 1, 20, 100, 250, 400 };
+	uint32_t elapsed = 0;
+	for (uint32_t i = 0; i < sizeof(sample_ms) / sizeof(sample_ms[0]); i++) {
+		delay_for_interval(sample_ms[i] - elapsed, NSEC_PER_MSEC);
+		elapsed = sample_ms[i];
+		ver1 = 0xffff;
+		(void)c73c3_spi_read16(0x02, &ver1);
+		say("exynos_camera: 73C3: version reg 0x02 at %u ms = %#06x%s\n", elapsed, ver1,
+		    ver1 == 0x10A0 || ver1 == 0x10A1 ? " (firmware booted)" : "");
+	}
+
+	/* fimc-is-companion_c3.c's CSI recovery (C3_CSI_ERROR_RECOVERY): a companion whose firmware
+	 * boots but whose MIPI output never comes up is woken with SPI 0x1450 = 0x0804. The vendor gates
+	 * it on the EVT0 signature (0xA0), but this firmware reports 0x2f00 and shows exactly that
+	 * symptom (0x3D alive, sensor streaming, CSIS0 PHY idle), so apply it unconditionally. */
+	(void)c73c3_spi_write16(0x1450, 0x0804);
+	say("exynos_camera: 73C3: CSI recovery applied (SPI 0x1450 = 0x0804)\n");
+
+	/* Master setfile (first 8 bytes = 2x 16-bit reg/val) */
+	for (uint32_t i = 0; i + 4 <= sizeof(c73c3_master_setfile) - 16; i += 4) {
+		uint16_t a = ((uint16_t)c73c3_master_setfile[i] << 8) | c73c3_master_setfile[i + 1];
+		uint16_t v = ((uint16_t)c73c3_master_setfile[i + 2] << 8) | c73c3_master_setfile[i + 3];
+		(void)c73c3_spi_write16(a, v);
+	}
+	delay_for_interval(1, NSEC_PER_MSEC);
+	/* Mode setfile (first 8 bytes = 2x 16-bit reg/val) */
+	for (uint32_t i = 0; i + 4 <= sizeof(c73c3_mode_setfile) - 16; i += 4) {
+		uint16_t a = ((uint16_t)c73c3_mode_setfile[i] << 8) | c73c3_mode_setfile[i + 1];
+		uint16_t v = ((uint16_t)c73c3_mode_setfile[i + 2] << 8) | c73c3_mode_setfile[i + 3];
+		(void)c73c3_spi_write16(a, v);
+	}
+	delay_for_interval(2, NSEC_PER_MSEC);
+	return true;
+}
+
+static uint32_t
+c73c3_i2c_write16(uint16_t reg, uint16_t val)
+{
+	uint8_t buf[4] = { (uint8_t)(reg >> 8), (uint8_t)reg, (uint8_t)(val >> 8), (uint8_t)val };
+	return hakios_hsi2c_message(&rear_sensor_bus, 0x3D, false, buf, 4, true);
+}
+
+static uint32_t
+c73c3_i2c_read16(uint16_t reg, uint16_t *val)
+{
+	uint8_t r[2] = { (uint8_t)(reg >> 8), (uint8_t)reg }, d[2] = { 0 };
+	uint32_t err = hakios_hsi2c_message(&rear_sensor_bus, 0x3D, false, r, 2, false);
+	if (err == 0) {
+		err = hakios_hsi2c_message(&rear_sensor_bus, 0x3D, true, d, 2, true);
+	}
+	if (err == 0) {
+		*val = ((uint16_t)d[0] << 8) | d[1];
+	}
+	return err;
+}
+
+/* step 1/2 hardware probe for the Exynos 8895 rear 12 MP camera (hsi2c_1 / hsi2c_2, S5K2L2 vs IMX333) */
+static void
+rear_probe_8895(void)
+{
+	uint8_t rfound[NRLDOS] = { 0 };
+	bool rmine[NRLDOS] = { false }, buck1_mine = false;
+	uint32_t cis0_gate_found, cis0_mux_found, cis0_div_found, cis0_qch_found;
+	uint32_t cis2_gate_found, cis2_mux_found, cis2_div_found, cis2_qch_found;
+	const uint32_t cis0_mux = 0x1024, cis0_div = 0x1824, cis0_gate = 0x202C, cis0_qch = 0x3004;
+	const uint32_t cis2_mux = 0x102C, cis2_div = 0x182C, cis2_gate = 0x2034, cis2_qch = 0x300C;
+	const uint32_t rear_rst_bank = 0x020, rear_rst_pin = 4; /* gpc0-4 */
+	const uint32_t rear_ois_bank = 0x040, rear_ois_pin = 0; /* gpc1-0 */
+	const uint32_t rear_prep_bank = 0x040, rear_prep_pin = 1; /* gpc1-1 */
+	const uint32_t rear_mclk_bank = 0x0A0, rear_mclk_pin = 0; /* gpk0-0 */
+	const uint32_t rear_mclk2_pin = 2; /* gpk0-2 (CIS_CLK2 -> 73C3) */
+
+	say("exynos_camera: rear-probe: starting non-destructive probe on greatlte hsi2c_1 & hsi2c_2 (full 2L2+73C3+OIS rails)\n");
+	if (pmic_get(B1CTRL1, &b1ctrl1_found) != 0 || pmic_get(B1CTRL2, &b1ctrl2_found) != 0) {
+		say("exynos_camera: rear-probe: BUCK1 read failed (%x)\n", pmic_bus.last_error);
+		return;
+	}
+	say("exynos_camera: rear-probe: VDDD_CORE_0.8V_COMP (BUCK1): B1CTRL1 %#x, B1CTRL2 %#x (target %#x)\n",
+	    b1ctrl1_found, b1ctrl2_found, BUCK1_VSEL);
+	if ((b1ctrl1_found & BUCK_ON) != 0 && ((b1ctrl1_found & BUCK_ON) != BUCK_ON || b1ctrl2_found != BUCK1_VSEL)) {
+		say("exynos_camera: rear-probe: BUCK1 is on at different state (%#x/%#x); aborting\n",
+		    b1ctrl1_found, b1ctrl2_found);
+		return;
+	}
+	for (uint32_t i = 0; i < NRLDOS; i++) {
+		if (pmic_get(rear_ldos[i].reg, &rfound[i]) != 0) {
+			say("exynos_camera: rear-probe: %s read failed (%x)\n", rear_ldos[i].name, pmic_bus.last_error);
+			return;
+		}
+		say("exynos_camera: rear-probe: %s = %#x (%s, code %#x, target %#x)\n",
+		    rear_ldos[i].name, rfound[i], (rfound[i] & LDO_ON) ? "on" : "off",
+		    rfound[i] & LDO_VSEL, rear_ldos[i].vsel);
+		if ((rfound[i] & LDO_ON) && (rfound[i] & LDO_VSEL) != rear_ldos[i].vsel) {
+			say("exynos_camera: rear-probe: %s is already on at different voltage; aborting\n", rear_ldos[i].name);
+			return;
+		}
+	}
+	if ((b2ctrl1_found & BUCK_ON) != 0 && ((b2ctrl1_found & BUCK_ON) != BUCK_ON || b2ctrl2_found != BUCK2_VSEL)) {
+		say("exynos_camera: rear-probe: BUCK2 is on at different state (%#x/%#x); aborting\n",
+		    b2ctrl1_found, b2ctrl2_found);
+		return;
+	}
+
+	cis0_gate_found = rd(cmu_top, cis0_gate);
+	cis0_mux_found = rd(cmu_top, cis0_mux);
+	cis0_div_found = rd(cmu_top, cis0_div);
+	cis0_qch_found = rd(cmu_top, cis0_qch);
+	if ((cis0_mux_found & 1u) != 0 || (cis0_div_found & 0x1fu) != 0) {
+		wr(cmu_top, cis0_mux, cis0_mux_found & ~1u);
+		wr(cmu_top, cis0_div, cis0_div_found & ~0x1fu);
+	}
+	wr(cmu_top, cis0_qch, cis0_qch_found | 3u);
+	wr(cmu_top, cis0_gate, cis0_gate_found | GATE_MANUAL | GATE_ON);
+
+	cis2_gate_found = rd(cmu_top, cis2_gate);
+	cis2_mux_found = rd(cmu_top, cis2_mux);
+	cis2_div_found = rd(cmu_top, cis2_div);
+	cis2_qch_found = rd(cmu_top, cis2_qch);
+	if ((cis2_mux_found & 1u) != 0 || (cis2_div_found & 0x1fu) != 0) {
+		wr(cmu_top, cis2_mux, cis2_mux_found & ~1u);
+		wr(cmu_top, cis2_div, cis2_div_found & ~0x1fu);
+	}
+	wr(cmu_top, cis2_qch, cis2_qch_found | 3u);
+	wr(cmu_top, cis2_gate, cis2_gate_found | GATE_MANUAL | GATE_ON);
+
+	pin_out(peric1 + rear_rst_bank, rear_rst_pin, false);
+	pin_out(peric1 + rear_ois_bank, rear_ois_pin, false);
+	pin_out(peric1 + rear_prep_bank, rear_prep_pin, false);
+	pin_out(peric1 + rear_mclk_bank, rear_mclk_pin, false);
+	pin_out(peric1 + rear_mclk_bank, rear_mclk2_pin, false);
+
+	if (!buck2_on()) {
+		goto down;
+	}
+	spin_us(200);
+
+	/* Phase 1: Companion + Sensor Analog + OIS rails, then BUCK1 */
+	static const uint32_t seq1[] = { R_COMP_AVDD, R_COMP_IO, R_COMP_CORE10 };
+	for (uint32_t s = 0; s < sizeof(seq1) / sizeof(seq1[0]); s++) {
+		uint32_t idx = seq1[s];
+		if (!(rfound[idx] & LDO_ON)) {
+			if ((rfound[idx] & LDO_VSEL) != rear_ldos[idx].vsel &&
+			    !pmic_put(rear_ldos[idx].reg, rear_ldos[idx].vsel, rear_ldos[idx].name)) {
+				goto down;
+			}
+			rmine[idx] = true;
+			if (!pmic_put(rear_ldos[idx].reg, (uint8_t)(LDO_ON | rear_ldos[idx].vsel), rear_ldos[idx].name)) {
+				goto down;
+			}
+			spin_us(200);
+		}
+	}
+	if ((b1ctrl1_found & BUCK_ON) != BUCK_ON) {
+		if (b1ctrl2_found != BUCK1_VSEL &&
+		    !pmic_put(B1CTRL2, BUCK1_VSEL, "BUCK1 voltage")) {
+			goto down;
+		}
+		buck1_mine = true;
+		if (!pmic_put(B1CTRL1, (uint8_t)((b1ctrl1_found & ~BUCK_ON) | BUCK_ON), "VDDD_CORE_0.8V_COMP (BUCK1)")) {
+			goto down;
+		}
+		spin_us(200);
+	}
+	static const uint32_t seq2[] = {
+		R_COMP_RET, R_VDDA, R_OIS_VDD18, R_OIS_VM, R_OIS_VDD28,
+		R_VDDAF, R_VDDIO, R_VDDD, R_COMP_NORET
+	};
+	for (uint32_t s = 0; s < sizeof(seq2) / sizeof(seq2[0]); s++) {
+		uint32_t idx = seq2[s];
+		if (!(rfound[idx] & LDO_ON)) {
+			if ((rfound[idx] & LDO_VSEL) != rear_ldos[idx].vsel &&
+			    !pmic_put(rear_ldos[idx].reg, rear_ldos[idx].vsel, rear_ldos[idx].name)) {
+				goto down;
+			}
+			rmine[idx] = true;
+			if (!pmic_put(rear_ldos[idx].reg, (uint8_t)(LDO_ON | rear_ldos[idx].vsel), rear_ldos[idx].name)) {
+				goto down;
+			}
+			if (idx == R_VDDAF) {
+				delay_for_interval(2, NSEC_PER_MSEC);
+			} else {
+				spin_us(200);
+			}
+		}
+	}
+
+	if (!hakios_hsi2c_map(&rear_sensor_bus, say) || !hakios_hsi2c_map(&rear_af_bus, say)) {
+		say("exynos_camera: rear-probe: failed to map rear I2C buses\n");
+		goto down;
+	}
+	hakios_hsi2c_power(&rear_sensor_bus);
+	hakios_hsi2c_reset(&rear_sensor_bus);
+	hakios_hsi2c_power(&rear_af_bus);
+	hakios_hsi2c_reset(&rear_af_bus);
+	spin_us(10);
+
+	pin_function(peric1 + rear_mclk_bank, rear_mclk_pin, 2);
+	pin_function(peric1 + rear_mclk_bank, rear_mclk2_pin, 2);
+	delay_for_interval(10, NSEC_PER_MSEC);
+	pin_out(peric1 + rear_rst_bank, rear_rst_pin, true);
+	pin_out(peric1 + rear_ois_bank, rear_ois_pin, true);
+	pin_out(peric1 + rear_prep_bank, rear_prep_pin, true);
+	delay_for_interval(10, NSEC_PER_MSEC);
+
+	(void)c73c3_load_firmware();
+
+	uint32_t gpc2_con = rd(peric1 + 0x060, 0);
+	uint32_t gpc2_dat = rd(peric1 + 0x060, 4);
+	say("exynos_camera: rear-probe: gpc2 CON %#x DAT %#x (bits[1:0]=hsi2c_1, [3:2]=hsi2c_2)\n",
+	    gpc2_con, gpc2_dat);
+
+	if ((gpc2_dat & 0x3u) == 0x3u) {
+		static const uint8_t targeted[] = { 0x3D, 0x2D, 0x1A, 0x10, 0x20, 0x34, 0x36, 0x5A };
+		char list[3 * 112 + 1];
+		uint8_t seen[0x78] = { 0 }, b = 0;
+		uint32_t n = 0, len = 0;
+		bool timed_out = false;
+
+		list[0] = '\0';
+		for (uint32_t i = 0; i < sizeof(targeted); i++) {
+			uint8_t a = targeted[i];
+			uint32_t err = hakios_hsi2c_message(&rear_sensor_bus, a, true, &b, 1, true);
+			if (err == 0) {
+				seen[a] = 1;
+				n++;
+				len += (uint32_t)snprintf(list + len, sizeof(list) - len, " %02x", a);
+			} else if (err != 0x400) {
+				timed_out = true;
+				break;
+			}
+		}
+		if (n == 0 && !timed_out) {
+			for (uint8_t a = 0x08; a <= 0x77; a++) {
+				uint32_t err = hakios_hsi2c_message(&rear_sensor_bus, a, true, &b, 1, true);
+				if (err == 0) {
+					seen[a] = 1;
+					n++;
+					len += (uint32_t)snprintf(list + len, sizeof(list) - len, " %02x", a);
+				} else if (err != 0x400) {
+					break;
+				}
+			}
+		}
+		say("exynos_camera: rear-probe: hsi2c_1 (0x10990000) scan: %u address(es)%s\n",
+		    n, n ? list : ": none");
+
+		if (seen[0x2D]) {
+			uint8_t reg[2] = { 0x00, 0x00 }, id[2] = { 0 }, rev = 0;
+			uint8_t reg_rev[2] = { 0x00, 0x02 };
+			if (hakios_hsi2c_message(&rear_sensor_bus, 0x2D, false, reg, 2, false) == 0 &&
+			    hakios_hsi2c_message(&rear_sensor_bus, 0x2D, true, id, 2, true) == 0) {
+				(void)hakios_hsi2c_message(&rear_sensor_bus, 0x2D, false, reg_rev, 2, false);
+				(void)hakios_hsi2c_message(&rear_sensor_bus, 0x2D, true, &rev, 1, true);
+				say("exynos_camera: rear-probe: 0x2D (S5K2L2) model ID %#06x, rev %#x\n",
+				    (id[0] << 8) | id[1], rev);
+			}
+		}
+		if (seen[0x1A]) {
+			uint8_t r16[2] = { 0x00, 0x16 }, id16[2] = { 0 }, r0[2] = { 0x00, 0x00 }, id0[2] = { 0 };
+			if (hakios_hsi2c_message(&rear_sensor_bus, 0x1A, false, r16, 2, false) == 0 &&
+			    hakios_hsi2c_message(&rear_sensor_bus, 0x1A, true, id16, 2, true) == 0) {
+				say("exynos_camera: rear-probe: 0x1A (IMX333) reg 0x0016 = %#06x\n",
+				    (id16[0] << 8) | id16[1]);
+			}
+			if (hakios_hsi2c_message(&rear_sensor_bus, 0x1A, false, r0, 2, false) == 0 &&
+			    hakios_hsi2c_message(&rear_sensor_bus, 0x1A, true, id0, 2, true) == 0) {
+				say("exynos_camera: rear-probe: 0x1A reg 0x0000 = %#06x\n",
+				    (id0[0] << 8) | id0[1]);
+			}
+		}
+		if (seen[0x3D]) {
+			say("exynos_camera: rear-probe: 0x3D (73C3 preprocessor) ACKed on hsi2c_1\n");
+		}
+		if ((gpc2_dat & 0xCu) == 0xCu) {
+			static const uint8_t targeted2[] = { 0x0C, 0x24 };
+			char list2[32];
+			uint8_t seen2[0x78] = { 0 }, pid = 0;
+			uint32_t n2 = 0, len2 = 0;
+
+			list2[0] = '\0';
+			for (uint32_t i = 0; i < sizeof(targeted2); i++) {
+				uint8_t a = targeted2[i];
+				uint32_t err = hakios_hsi2c_message(&rear_af_bus, a, true, &b, 1, true);
+				if (err == 0) {
+					seen2[a] = 1;
+					n2++;
+					len2 += (uint32_t)snprintf(list2 + len2, sizeof(list2) - len2, " %02x", a);
+				} else if (err != 0x400) {
+					break;
+				}
+			}
+			say("exynos_camera: rear-probe: hsi2c_2 (0x109A0000) targeted probe: %u address(es)%s\n",
+			    n2, n2 ? list2 : ": none");
+			if (seen2[0x0C] && hakios_hsi2c_read_reg(&rear_af_bus, 0x0C, 0x03, &pid, 1) == 0) {
+				say("exynos_camera: rear-probe: 0x0C (AK7371 AF) PID = %#x\n", pid);
+			}
+			if (seen2[0x24]) {
+				say("exynos_camera: rear-probe: 0x24 (RumbaS6 OIS) ACKed on hsi2c_2\n");
+			}
+		} else {
+			say("exynos_camera: rear-probe: hsi2c_2 lines not idle high (DAT[3:2]=%#x); skipping scan\n",
+			    (gpc2_dat >> 2) & 0x3u);
+		}
+
+		/* Step 5 rear test capture (cam_s9_rear_probe=2): S5K2L2 2016x1512 4-lane -> CSIS0 (0x12CA0000) */
+		if (cam_rear_probe >= 2 && seen[0x2D]) {
+			const struct { const struct s5k2l2_reg *t; uint32_t cnt; } tables[2] = {
+				{ s5k2l2_global, (uint32_t)(sizeof(s5k2l2_global) / sizeof(s5k2l2_global[0])) },
+				{ s5k2l2_2016x1512, (uint32_t)(sizeof(s5k2l2_2016x1512) / sizeof(s5k2l2_2016x1512[0])) },
+			};
+			bool load_ok = true;
+			delay_for_interval(3, NSEC_PER_MSEC);
+			for (uint32_t ti = 0; ti < 2 && load_ok; ti++) {
+				const struct s5k2l2_reg *t = tables[ti].t;
+				uint32_t cnt = tables[ti].cnt;
+				for (uint32_t idx = 0; idx < cnt && load_ok; ) {
+					if (t[idx].size == 0) {
+						uint32_t us = t[idx].val ? t[idx].val : 1000;
+						delay_for_interval(us, NSEC_PER_USEC);
+						idx++;
+					} else if (t[idx].size == 3) {
+						uint8_t bbuf[2 + 24];
+						uint32_t nwords = 0;
+						bbuf[0] = (uint8_t)(t[idx].addr >> 8);
+						bbuf[1] = (uint8_t)t[idx].addr;
+						while (idx + nwords < cnt && t[idx + nwords].size == 3 &&
+						       t[idx + nwords].addr == t[idx].addr && nwords < 12) {
+							bbuf[2 + 2 * nwords] = (uint8_t)(t[idx + nwords].val >> 8);
+							bbuf[3 + 2 * nwords] = (uint8_t)t[idx + nwords].val;
+							nwords++;
+						}
+						if (hakios_hsi2c_message(&rear_sensor_bus, 0x2D, false, bbuf, 2 + 2 * nwords, true) != 0) {
+							say("exynos_camera: rear-step5: burst write failed at tbl %u idx %u (%x)\n",
+							    ti, idx, rear_sensor_bus.last_error);
+							load_ok = false;
+						}
+						idx += nwords;
+					} else {
+						uint8_t wbuf[4] = { (uint8_t)(t[idx].addr >> 8), (uint8_t)t[idx].addr, 0, 0 };
+						uint32_t len = t[idx].size == 1 ? 1u : 2u;
+						if (len == 2) {
+							wbuf[2] = (uint8_t)(t[idx].val >> 8);
+							wbuf[3] = (uint8_t)t[idx].val;
+						} else {
+							wbuf[2] = (uint8_t)t[idx].val;
+						}
+						if (hakios_hsi2c_message(&rear_sensor_bus, 0x2D, false, wbuf, 2 + len, true) != 0) {
+							say("exynos_camera: rear-step5: write %#x=%#x failed at tbl %u idx %u (%x)\n",
+							    t[idx].addr, t[idx].val, ti, idx, rear_sensor_bus.last_error);
+							load_ok = false;
+						}
+						idx++;
+					}
+				}
+			}
+			if (load_ok) {
+				/* Set exposure 1200 lines, gain 0x40 (2x) */
+				const uint16_t exp_ops[][3] = {
+					{ 0x0104, 0x01, 1 }, { 0x0202, 1200, 2 }, { 0x0204, 0x0040, 2 }, { 0x0104, 0x00, 1 },
+				};
+				for (uint32_t i = 0; i < 4; i++) {
+					uint8_t wb[4] = { (uint8_t)(exp_ops[i][0] >> 8), (uint8_t)exp_ops[i][0], 0, 0 };
+					if (exp_ops[i][2] == 2) {
+						wb[2] = (uint8_t)(exp_ops[i][1] >> 8);
+						wb[3] = (uint8_t)exp_ops[i][1];
+					} else {
+						wb[2] = (uint8_t)exp_ops[i][1];
+					}
+					(void)hakios_hsi2c_message(&rear_sensor_bus, 0x2D, false, wb, 2 + exp_ops[i][2], true);
+				}
+				uint16_t rw[4] = { 0 };
+				const uint16_t qregs[4] = { 0x034C, 0x034E, 0x0340, 0x0342 };
+				for (uint32_t i = 0; i < 4; i++) {
+					uint8_t rb[2] = { 0 }, ra[2] = { (uint8_t)(qregs[i] >> 8), (uint8_t)qregs[i] };
+					if (hakios_hsi2c_message(&rear_sensor_bus, 0x2D, false, ra, 2, false) == 0 &&
+					    hakios_hsi2c_message(&rear_sensor_bus, 0x2D, true, rb, 2, true) == 0) {
+						rw[i] = (uint16_t)((rb[0] << 8) | rb[1]);
+					}
+				}
+				say("exynos_camera: rear-step5: S5K2L2 loaded (%u+%u ops); output %u x %u, fll %u, llp %u\n",
+				    tables[0].cnt, tables[1].cnt, rw[0], rw[1], rw[2], rw[3]);
+
+				if (isp_up() && !mmu_translating() && buffer_get()) {
+					vm_offset_t csis0 = ml_io_map(0x12CA0000UL, 0x1000);
+					vm_offset_t wdma0 = ml_io_map(0x12CA1000UL, 0x1000);
+					if (csis0 != 0 && wdma0 != 0) {
+						uint32_t iso0_was = rd(pmu, 0x070C);
+						uint32_t rst0_was = rd(sysreg_isppre, dphy_reset_off);
+						const uint32_t rw_w = 2016, rw_h = 1512, rw_lb = rw_w * 2;
+						const uint32_t rw_bytes = rw_h * rw_lb;
+
+						/* CSIS0 D-PHY isolation off + reset pulse */
+						wr(pmu, 0x070C, iso0_was | 1u);
+						wr(sysreg_isppre, dphy_reset_off, rst0_was & ~1u);
+						wr(sysreg_isppre, dphy_reset_off, (rst0_was & ~1u) | 1u);
+
+						/* Reset CDMA & CSIS0 */
+						wr(cdma, CDMA_CTRL, rd(cdma, CDMA_CTRL) | 1u);
+						(void)wait_for(cdma, CDMA_CTRL, 1u, 0, 1000, false);
+						wr(cdma, CDMA_CTRL, rd(cdma, CDMA_CTRL) & ~1u);
+						wr(csis0, CSIS_CMN_CTRL, rd(csis0, CSIS_CMN_CTRL) | CMN_SW_RESET);
+						(void)wait_for(csis0, CSIS_CMN_CTRL, CMN_SW_RESET, 0, 100, false);
+
+						wr(csis0, CSIS_INT_MSK0, CSIS_IRQ_MASK0);
+						wr(csis0, CSIS_INT_MSK1, CSIS_IRQ_MASK1);
+						wr(csis0, CSIS_INT_SRC0, rd(csis0, CSIS_INT_SRC0));
+						wr(csis0, CSIS_INT_SRC1, rd(csis0, CSIS_INT_SRC1));
+						wr(csis0, CSIS_CMN_CTRL, (rd(csis0, CSIS_CMN_CTRL) &
+						    ~((3u << CMN_LANES_SHIFT) | (3u << CMN_INTERLEAVE_SHIFT))) |
+						    (3u << CMN_LANES_SHIFT) | (3u << CMN_INTERLEAVE_SHIFT)); /* 4 lanes */
+						wr(csis0, CSIS_PHY_CMN_CTRL, (rd(csis0, CSIS_PHY_CMN_CTRL) & ~(0xfu << PHY_ENABLE_DAT_SHIFT)) |
+						    (0xfu << PHY_ENABLE_DAT_SHIFT));
+						wr(csis0, CSIS_ISP_CONFIG(0), (rd(csis0, CSIS_ISP_CONFIG(0)) & ~0x33ffu) |
+						    (1u << 12) | (HW_FORMAT_RAW10 << 2) | 0);
+						wr(csis0, CSIS_ISP_RESOL(0), (rw_h << 16) | rw_w);
+						wr(csis0, CSIS_ISP_CONFIG(1), (rd(csis0, CSIS_ISP_CONFIG(1)) & ~0x33ffu) |
+						    (1u << 12) | (HW_FORMAT_UNKNOWN << 2) | 1);
+						wr(csis0, CSIS_ISP_RESOL(1), 0);
+						wr(csis0, CSIS_ISP_CONFIG(2), (rd(csis0, CSIS_ISP_CONFIG(2)) & ~0x33ffu) |
+						    (1u << 12) | (HW_FORMAT_EMBEDDED << 2) | 0);
+						wr(csis0, CSIS_ISP_RESOL(2), 0);
+						wr(csis0, CSIS_ISP_CONFIG(3), (rd(csis0, CSIS_ISP_CONFIG(3)) & ~0x33ffu) |
+						    (1u << 12) | (HW_FORMAT_UNKNOWN << 2) | 3);
+						wr(csis0, CSIS_ISP_RESOL(3), 0);
+
+						/* CSI_ID_A M4S4 D-PHY defaults + HSSETTLE=11 */
+						wr(csis0, 0x708, 0x1F4);
+						wr(csis0, 0x70C, 0x800);
+						wr(csis0, 0x710, 0x10001249);
+						wr(csis0, 0x714, 0x500002);
+						wr(csis0, 0x718, 0x9E003E00);
+						wr(csis0, 0x71C, 0x46);
+						wr(csis0, 0x720, 0xC000002C);
+						wr(csis0, 0x728, 0x3FEA);
+						wr(csis0, 0x72C, 0xC0000);
+						wr(csis0, 0x730, 0x140);
+						wr(csis0, CSIS_PHY_CMN_CTRL, (rd(csis0, CSIS_PHY_CMN_CTRL) & 0x0000ffffu) |
+						    (11u << 24) | (1u << 16));
+
+						/* Configure WDMA0 + CDMA */
+						wr(wdma0, DMA_FMT, rd(wdma0, DMA_FMT) & ~0x3fu);
+						wr(wdma0, DMA_RESOL, (rd(wdma0, DMA_RESOL) & ~0x3fffu) | rw_w);
+						wr(wdma0, VCMN + VCMN_OTF_FORMAT, rd(wdma0, VCMN + VCMN_OTF_FORMAT) & ~3u);
+						wr(wdma0, VCMN + VCMN_DATA_CTRL, rd(wdma0, VCMN + VCMN_DATA_CTRL) | 1u);
+						for (uint32_t vc = 1; vc < 4; vc++) {
+							wr(wdma0, vc * 0x100u + DMA_CTRL, rd(wdma0, vc * 0x100u + DMA_CTRL) | DMA_ON);
+						}
+						wr(wdma0, VCMN + VCMN_INT_MASK, VCMN_IRQ_MASK);
+						wr(wdma0, VCMN + VCMN_INT_SRC, rd(wdma0, VCMN + VCMN_INT_SRC));
+						dma_common();
+						memset((void *)buffer, CANARY, rw_bytes);
+						cache_flush(buffer, rw_bytes);
+						wr(wdma0, DMA_CTRL, rd(wdma0, DMA_CTRL) & ~DMA_FRAMEPTR_MASK);
+						for (uint32_t i = 0; i < 8; i++) {
+							wr(wdma0, DMA_ADDR(i), (uint32_t)buffer_pa);
+						}
+						wr(wdma0, VCMN + VCMN_INT_SRC, rd(wdma0, VCMN + VCMN_INT_SRC));
+						wr(wdma0, DMA_CTRL, (rd(wdma0, DMA_CTRL) & ~DMA_ON) | DMA_UPDT_PTR_EN);
+
+						/* Enable CSIS0 link */
+						wr(csis0, CSIS_CMN_CTRL, rd(csis0, CSIS_CMN_CTRL) | CMN_UPDATE_SHADOW);
+						wr(csis0, CSIS_CMN_CTRL, rd(csis0, CSIS_CMN_CTRL) & ~CMN_PHY_SEL);
+						wr(csis0, CSIS_PHY_CMN_CTRL, rd(csis0, CSIS_PHY_CMN_CTRL) | PHY_ENABLE_CLK);
+						wr(csis0, CSIS_CMN_CTRL, rd(csis0, CSIS_CMN_CTRL) & ~CMN_QCHANNEL_EN);
+						wr(csis0, CSIS_CMN_CTRL, rd(csis0, CSIS_CMN_CTRL) | CMN_CSI_EN);
+
+						if (seen[0x3D]) {
+							uint16_t fc_c3 = 0xffff;
+							(void)c73c3_i2c_write16(0xFCFC, 0x2000);
+							(void)c73c3_i2c_write16(0x0042, 7); /* C73C3_S5K2L2_CONFIG_2016X1512_30 */
+							(void)c73c3_i2c_write16(0x0BE4, 1); /* api_pafstat_bBypass */
+							(void)c73c3_i2c_write16(0x0C2E, 1); /* api_cafstat_bBypass */
+							(void)c73c3_i2c_write16(0xFCFC, 0x4000);
+							(void)c73c3_i2c_write16(0x6802, 1); /* HOST_INTRP_ChangeConfig */
+							delay_for_interval(2, NSEC_PER_MSEC);
+							(void)c73c3_i2c_write16(0x6800, 1); /* HOST_INTRP_StreamEnable */
+							(void)c73c3_i2c_read16(0x6800, &fc_c3);
+							say("exynos_camera: rear-step5: 73C3 StreamEnable = %#06x\n", fc_c3);
+
+							/* The companion's own frame counter lives in page 0x2000 at 0x0050
+							 * (fimc-is-companion_c3.c's frame-count read). If it advances while
+							 * CSIS0's FRM stays 0, the companion is processing but its MIPI output
+							 * is not reaching the AP. */
+							uint16_t c3_fr = 0xffff, c3_ver = 0xffff;
+							delay_for_interval(20, NSEC_PER_MSEC);
+							(void)c73c3_i2c_write16(0xFCFC, 0x2000);
+							(void)c73c3_i2c_read16(0x0050, &c3_fr);
+							(void)c73c3_i2c_read16(0x02, &c3_ver);
+							say("exynos_camera: rear-step5: 73C3 frame counter 0x2000:0x0050 = %#06x, "
+							    "version 0x02 = %#06x after stream-on\n", c3_fr, c3_ver);
+						}
+
+						/* S5K2L2 stream on: 0x0100 = 0x0103 */
+						uint8_t son[4] = { 0x01, 0x00, 0x01, 0x03 };
+						uint8_t soff[3] = { 0x01, 0x00, 0x00 };
+						uint8_t fc = 0xff, fc_reg[2] = { 0x00, 0x05 };
+						(void)hakios_hsi2c_message(&rear_sensor_bus, 0x2D, false, son, 4, true);
+
+						bool got_end = false;
+						for (unsigned ms = 0; ms < 500; ms += 5) {
+							delay_for_interval(5, NSEC_PER_MSEC);
+							if (rd(wdma0, VCMN + VCMN_INT_SRC) & DMA_FRM_END0) {
+								got_end = true;
+								break;
+							}
+						}
+						if (hakios_hsi2c_message(&rear_sensor_bus, 0x2D, false, fc_reg, 2, false) == 0) {
+							(void)hakios_hsi2c_message(&rear_sensor_bus, 0x2D, true, &fc, 1, true);
+						}
+						say("exynos_camera: rear-step5: fc=%#x, got_end=%d, CSIS0 PHY_STATUS=%#x INT0=%#x INT1=%#x FRM=%u; "
+						    "WDMA0 ACT=%#x ISRC=%#x ERR=%#x\n",
+						    fc, got_end ? 1 : 0, rd(csis0, CSIS_PHY_STATUS), rd(csis0, CSIS_INT_SRC0),
+						    rd(csis0, CSIS_INT_SRC1), rd(csis0, CSIS_FRM_CNT_CH0), rd(wdma0, DMA_ACT_CTRL),
+						    rd(wdma0, VCMN + VCMN_INT_SRC), rd(wdma0, VCMN + VCMN_ERR_CODE));
+
+						/* Stop sensor + 73C3 + WDMA0 + CSIS0 */
+						(void)hakios_hsi2c_message(&rear_sensor_bus, 0x2D, false, soff, 3, true);
+						if (seen[0x3D]) {
+							(void)c73c3_i2c_write16(0xFCFC, 0x4000);
+							(void)c73c3_i2c_write16(0x6800, 0);
+						}
+						wr(wdma0, DMA_CTRL, (rd(wdma0, DMA_CTRL) & ~DMA_UPDT_PTR_EN) | DMA_ON);
+						(void)wait_for(wdma0, DMA_ACT_CTRL, DMA_ON, 0, 50000, false);
+						wr(csis0, CSIS_PHY_CMN_CTRL, rd(csis0, CSIS_PHY_CMN_CTRL) &
+						    ~(PHY_ENABLE_CLK | (0xfu << PHY_ENABLE_DAT_SHIFT)));
+						wr(csis0, CSIS_CMN_CTRL, (rd(csis0, CSIS_CMN_CTRL) & ~CMN_CSI_EN) | CMN_QCHANNEL_EN);
+						wr(csis0, CSIS_CMN_CTRL, rd(csis0, CSIS_CMN_CTRL) | CMN_SW_RESET);
+						(void)wait_for(csis0, CSIS_CMN_CTRL, CMN_SW_RESET, 0, 100, false);
+
+						/* Check memory changes & center 64x64 patch */
+						cache_flush(buffer, rw_bytes);
+						uint32_t changed = 0, last = 0;
+						for (uint32_t i = 0; i < rw_bytes; i += 8) {
+							uint64_t w = *(const volatile uint64_t *)(buffer + i);
+							if (w != 0xA5A5A5A5A5A5A5A5ULL) {
+								changed += 8;
+								last = i + 8;
+							}
+						}
+						if (changed != 0) {
+							uint64_t sum = 0;
+							uint32_t lo = 1023, hi = 0, n = 0;
+							for (uint32_t y = rw_h / 2 - 32; y < rw_h / 2 + 32; y++) {
+								const uint8_t *line = (const uint8_t *)(buffer + (uint64_t)y * rw_lb);
+								for (uint32_t x = rw_w / 2 - 32; x < rw_w / 2 + 32; x++) {
+									uint32_t p = ((uint32_t)line[2 * x] | ((uint32_t)line[2 * x + 1] << 8)) & 0x3ff;
+									sum += p;
+									lo = p < lo ? p : lo;
+									hi = p > hi ? p : hi;
+									n++;
+								}
+							}
+							say("exynos_camera: rear-step5: MEMORY CHANGED %u bytes (last %u): 64x64 patch mean %llu.%02llu (%u..%u)\n",
+							    changed, last, sum / n, (sum % n) * 100 / n, lo, hi);
+						} else {
+							say("exynos_camera: rear-step5: 0 bytes changed in buffer\n");
+						}
+
+						if ((rst0_was & 1u) == 0) {
+							wr(sysreg_isppre, dphy_reset_off, rd(sysreg_isppre, dphy_reset_off) & ~1u);
+						}
+						if ((iso0_was & 1u) == 0) {
+							wr(pmu, 0x070C, rd(pmu, 0x070C) & ~1u);
+						}
+					}
+					isp_down();
+				}
+			}
+		}
+	} else {
+		say("exynos_camera: rear-probe: hsi2c_1 lines not idle high (DAT[1:0]=%#x); skipping scan\n", gpc2_dat & 0x3u);
+	}
+
+down:
+	spi1_deinit();
+	pin_out(peric1 + rear_prep_bank, rear_prep_pin, false);
+	pin_out(peric1 + rear_ois_bank, rear_ois_pin, false);
+	pin_out(peric1 + rear_rst_bank, rear_rst_pin, false);
+	pin_out(peric1 + rear_mclk_bank, rear_mclk_pin, false);
+	pin_out(peric1 + rear_mclk_bank, rear_mclk2_pin, false);
+	spin_us(1000);
+	for (uint32_t p = 0; p < 4; p++) {
+		pin_function(peric1 + 0x060, p, 0); /* gpc2-0..3 back to inputs */
+	}
+	static const uint32_t off_seq[] = {
+		R_COMP_NORET, R_VDDD, R_VDDIO, R_VDDAF, R_OIS_VDD28, R_OIS_VM, R_OIS_VDD18,
+		R_VDDA, R_COMP_RET, R_COMP_CORE10, R_COMP_IO, R_COMP_AVDD
+	};
+	for (uint32_t s = 0; s < sizeof(off_seq) / sizeof(off_seq[0]); s++) {
+		uint32_t idx = off_seq[s];
+		if (rmine[idx]) {
+			bool was_broken = broken;
+			broken = false;
+			if (pmic_put(rear_ldos[idx].reg, rear_ldos[idx].vsel, rear_ldos[idx].name)) {
+				rmine[idx] = false;
+			}
+			broken = broken || was_broken;
+		}
+	}
+	if (buck1_mine) {
+		bool was_broken = broken;
+		broken = false;
+		if (pmic_put(B1CTRL1, (uint8_t)(b1ctrl1_found & ~BUCK_ON), "VDDD_CORE_0.8V_COMP (BUCK1)")) {
+			buck1_mine = false;
+		}
+		broken = broken || was_broken;
+	}
+	buck2_off();
+	wr(cmu_top, cis0_gate, cis0_gate_found);
+	wr(cmu_top, cis0_qch, cis0_qch_found);
+	wr(cmu_top, cis0_div, cis0_div_found);
+	wr(cmu_top, cis0_mux, cis0_mux_found);
+	wr(cmu_top, cis2_gate, cis2_gate_found);
+	wr(cmu_top, cis2_qch, cis2_qch_found);
+	wr(cmu_top, cis2_div, cis2_div_found);
+	wr(cmu_top, cis2_mux, cis2_mux_found);
+	say("exynos_camera: rear-probe: powered down cleanly\n");
+}
+
+/* direct probe + step-5 capture for the Exynos 8895 rear telephoto camera (S5K3M3 -> CSIS2, no preprocessor) */
+static void
+rear_tele_probe_8895(void)
+{
+	static const uint32_t ois_idxs[3] = { R_OIS_VDD18, R_OIS_VM, R_OIS_VDD28 };
+	uint8_t ois_found[3] = { 0 };
+	bool omine[3] = { false };
+	uint32_t cis0_gate_found, cis0_mux_found, cis0_div_found, cis0_qch_found;
+	const uint32_t cis0_mux = 0x1024, cis0_div = 0x1824, cis0_gate = 0x202C, cis0_qch = 0x3004;
+	const uint32_t tele_rst_bank = 0x040, tele_rst_pin = 2;   /* peric1 gpc1-2 */
+	const uint32_t tele_ois_bank = 0x040, tele_ois_pin = 0;   /* peric1 gpc1-0 */
+	const uint32_t tele_2p8_bank = 0x040, tele_2p8_pin = 3;   /* peric1 gpc1-3 */
+	const uint32_t tele_mclk_bank = 0x0A0, tele_mclk_pin = 0; /* peric1 gpk0-0 */
+	const uint32_t tele_1p0_bank = 0x0E0, tele_1p0_pin = 3;   /* peric1 gpe6-3 */
+	const uint32_t tele_af_bank = 0x0C0, tele_af_pin = 0;     /* peric0 gpf1-0 */
+	const uint32_t tele_io_bank = 0x0A0, tele_io_pin = 7;     /* peric0 gpe7-7 */
+
+	say("exynos_camera: tele-probe: starting S5K3M3 + AK7371 probe on hsi2c_3 / hsi2c_4 -> CSIS2\n");
+	for (uint32_t i = 0; i < 3; i++) {
+		uint32_t idx = ois_idxs[i];
+		if (pmic_get(rear_ldos[idx].reg, &ois_found[i]) != 0) {
+			say("exynos_camera: tele-probe: %s read failed (%x)\n", rear_ldos[idx].name, pmic_bus.last_error);
+			return;
+		}
+		if ((ois_found[i] & LDO_ON) && (ois_found[i] & LDO_VSEL) != rear_ldos[idx].vsel) {
+			say("exynos_camera: tele-probe: %s already on at %#x; aborting\n", rear_ldos[idx].name, ois_found[i]);
+			return;
+		}
+	}
+	if ((b2ctrl1_found & BUCK_ON) != 0 && ((b2ctrl1_found & BUCK_ON) != BUCK_ON || b2ctrl2_found != BUCK2_VSEL)) {
+		say("exynos_camera: tele-probe: BUCK2 already on at different state (%#x/%#x); aborting\n",
+		    b2ctrl1_found, b2ctrl2_found);
+		return;
+	}
+
+	cis0_gate_found = rd(cmu_top, cis0_gate);
+	cis0_mux_found = rd(cmu_top, cis0_mux);
+	cis0_div_found = rd(cmu_top, cis0_div);
+	cis0_qch_found = rd(cmu_top, cis0_qch);
+	if ((cis0_mux_found & 1u) != 0 || (cis0_div_found & 0x1fu) != 0) {
+		wr(cmu_top, cis0_mux, cis0_mux_found & ~1u);
+		wr(cmu_top, cis0_div, cis0_div_found & ~0x1fu);
+	}
+	wr(cmu_top, cis0_qch, cis0_qch_found | 3u);
+	wr(cmu_top, cis0_gate, cis0_gate_found | GATE_MANUAL | GATE_ON);
+
+	/* Drive all control/enable pins low before power-up */
+	pin_out(peric1 + tele_rst_bank, tele_rst_pin, false);
+	pin_out(peric1 + tele_ois_bank, tele_ois_pin, false);
+	pin_out(peric1 + tele_mclk_bank, tele_mclk_pin, false);
+	pin_out(peric1 + tele_2p8_bank, tele_2p8_pin, false);
+	pin_out(peric1 + tele_1p0_bank, tele_1p0_pin, false);
+	pin_out(peric0 + tele_af_bank, tele_af_pin, false);
+	pin_out(peric0 + tele_io_bank, tele_io_pin, false);
+
+	/* module-3m3 power_seq_id == 1 power-on order */
+	pin_out(peric1 + tele_2p8_bank, tele_2p8_pin, true);
+	pin_out(peric1 + tele_1p0_bank, tele_1p0_pin, true);
+	pin_out(peric0 + tele_af_bank, tele_af_pin, true);
+	delay_for_interval(2, NSEC_PER_MSEC);
+
+	if (!buck2_on()) {
+		goto down;
+	}
+	spin_us(200);
+	for (uint32_t i = 0; i < 3; i++) {
+		uint32_t idx = ois_idxs[i];
+		if (!(ois_found[i] & LDO_ON)) {
+			if ((ois_found[i] & LDO_VSEL) != rear_ldos[idx].vsel &&
+			    !pmic_put(rear_ldos[idx].reg, rear_ldos[idx].vsel, rear_ldos[idx].name)) {
+				goto down;
+			}
+			omine[i] = true;
+			if (!pmic_put(rear_ldos[idx].reg, (uint8_t)(LDO_ON | rear_ldos[idx].vsel), rear_ldos[idx].name)) {
+				goto down;
+			}
+			spin_us(200);
+		}
+	}
+
+	pin_out(peric0 + tele_io_bank, tele_io_pin, true);
+	spin_us(100);
+
+	if (!hakios_hsi2c_map(&tele_sensor_bus, say) || !hakios_hsi2c_map(&tele_af_bus, say)) {
+		say("exynos_camera: tele-probe: failed to map tele I2C buses\n");
+		goto down;
+	}
+	hakios_hsi2c_power(&tele_sensor_bus);
+	hakios_hsi2c_reset(&tele_sensor_bus);
+	hakios_hsi2c_power(&tele_af_bus);
+	hakios_hsi2c_reset(&tele_af_bus);
+	spin_us(10);
+
+	pin_function(peric1 + tele_mclk_bank, tele_mclk_pin, 2);
+	delay_for_interval(2, NSEC_PER_MSEC);
+	pin_out(peric1 + tele_rst_bank, tele_rst_pin, true);
+	delay_for_interval(8, NSEC_PER_MSEC);
+	pin_out(peric1 + tele_ois_bank, tele_ois_pin, true);
+	delay_for_interval(10, NSEC_PER_MSEC);
+
+	uint32_t gpc2_con = rd(peric1 + 0x060, 0);
+	uint32_t gpc2_dat = rd(peric1 + 0x060, 4);
+	say("exynos_camera: tele-probe: gpc2 CON %#x DAT %#x (bits[5:4]=hsi2c_3, [7:6]=hsi2c_4)\n",
+	    gpc2_con, gpc2_dat);
+
+	bool ack_3m3 = false;
+	if ((gpc2_dat & 0x30u) == 0x30u) {
+		uint8_t reg_id[2] = { 0x00, 0x00 }, reg_rev[2] = { 0x00, 0x02 };
+		uint8_t id[2] = { 0, 0 }, rev = 0;
+		uint32_t err = hakios_hsi2c_message(&tele_sensor_bus, 0x2D, false, reg_id, 2, false);
+		if (err == 0) {
+			err = hakios_hsi2c_message(&tele_sensor_bus, 0x2D, true, id, 2, true);
+		}
+		if (err == 0) {
+			ack_3m3 = true;
+			(void)hakios_hsi2c_message(&tele_sensor_bus, 0x2D, false, reg_rev, 2, false);
+			(void)hakios_hsi2c_message(&tele_sensor_bus, 0x2D, true, &rev, 1, true);
+			say("exynos_camera: tele-probe: 0x2D (S5K3M3) model ID %#06x, rev %#x\n",
+			    (id[0] << 8) | id[1], rev);
+		} else {
+			say("exynos_camera: tele-probe: 0x2D NACK/error (%#x) on hsi2c_3\n", err);
+		}
+	} else {
+		say("exynos_camera: tele-probe: hsi2c_3 lines not idle high (DAT[5:4]=%#x)\n",
+		    (gpc2_dat >> 4) & 0x3u);
+	}
+
+	if ((gpc2_dat & 0xC0u) == 0xC0u) {
+		uint8_t pid = 0;
+		uint32_t err = hakios_hsi2c_read_reg(&tele_af_bus, 0x0F, 0x03, &pid, 1);
+		if (err == 0) {
+			say("exynos_camera: tele-probe: 0x0F (AK7371 Tele AF) PID = %#x\n", pid);
+		} else {
+			say("exynos_camera: tele-probe: 0x0F (Tele AF) read error (%#x)\n", err);
+		}
+	} else {
+		say("exynos_camera: tele-probe: hsi2c_4 lines not idle high (DAT[7:6]=%#x)\n",
+		    (gpc2_dat >> 6) & 0x3u);
+	}
+
+	if (ack_3m3) {
+		const struct { const struct s5k3m3_op *t; uint32_t cnt; } tables[2] = {
+			{ s5k3m3_global, (uint32_t)(sizeof(s5k3m3_global) / sizeof(s5k3m3_global[0])) },
+			{ s5k3m3_2016x1512, (uint32_t)(sizeof(s5k3m3_2016x1512) / sizeof(s5k3m3_2016x1512[0])) },
+		};
+		bool load_ok = true;
+		for (uint32_t ti = 0; ti < 2 && load_ok; ti++) {
+			const struct s5k3m3_op *t = tables[ti].t;
+			uint32_t cnt = tables[ti].cnt;
+			for (uint32_t idx = 0; idx < cnt && load_ok; idx++) {
+				if (t[idx].size == 0) {
+					uint32_t us = t[idx].val ? t[idx].val : 1000;
+					delay_for_interval(us, NSEC_PER_USEC);
+				} else {
+					uint8_t wbuf[4] = { (uint8_t)(t[idx].reg >> 8), (uint8_t)t[idx].reg, 0, 0 };
+					uint32_t len = t[idx].size == 1 ? 1u : 2u;
+					if (len == 2) {
+						wbuf[2] = (uint8_t)(t[idx].val >> 8);
+						wbuf[3] = (uint8_t)t[idx].val;
+					} else {
+						wbuf[2] = (uint8_t)t[idx].val;
+					}
+					if (hakios_hsi2c_message(&tele_sensor_bus, 0x2D, false, wbuf, 2 + len, true) != 0) {
+						say("exynos_camera: tele-step5: write %#x=%#x failed at tbl %u idx %u (%x)\n",
+						    t[idx].reg, t[idx].val, ti, idx, tele_sensor_bus.last_error);
+						load_ok = false;
+					}
+				}
+			}
+		}
+		if (load_ok) {
+			uint16_t rw[4] = { 0 };
+			const uint16_t qregs[4] = { 0x034C, 0x034E, 0x0340, 0x0342 };
+			for (uint32_t i = 0; i < 4; i++) {
+				uint8_t rb[2] = { 0 }, ra[2] = { (uint8_t)(qregs[i] >> 8), (uint8_t)qregs[i] };
+				if (hakios_hsi2c_message(&tele_sensor_bus, 0x2D, false, ra, 2, false) == 0 &&
+				    hakios_hsi2c_message(&tele_sensor_bus, 0x2D, true, rb, 2, true) == 0) {
+					rw[i] = (uint16_t)((rb[0] << 8) | rb[1]);
+				}
+			}
+			say("exynos_camera: tele-step5: S5K3M3 loaded (%u+%u ops); output %u x %u, fll %u, llp %u\n",
+			    tables[0].cnt, tables[1].cnt, rw[0], rw[1], rw[2], rw[3]);
+
+			if (isp_up() && !mmu_translating() && buffer_get()) {
+				vm_offset_t csis2 = ml_io_map(0x12CC0000UL, 0x1000);
+				vm_offset_t wdma2 = ml_io_map(0x12CC1000UL, 0x1000);
+				if (csis2 != 0 && wdma2 != 0) {
+					uint32_t iso2_was = rd(pmu, 0x0710);
+					uint32_t rst2_was = rd(sysreg_isppre, dphy_reset_off);
+					const uint32_t rw_w = 2016, rw_h = 1512, rw_lb = rw_w * 2;
+					const uint32_t rw_bytes = rw_h * rw_lb;
+
+					/* CSIS2 D-PHY isolation off + reset pulse (bit 1) */
+					wr(pmu, 0x0710, iso2_was | 1u);
+					wr(sysreg_isppre, dphy_reset_off, rst2_was & ~2u);
+					wr(sysreg_isppre, dphy_reset_off, (rst2_was & ~2u) | 2u);
+
+					/* Reset CDMA & CSIS2 */
+					wr(cdma, CDMA_CTRL, rd(cdma, CDMA_CTRL) | 1u);
+					(void)wait_for(cdma, CDMA_CTRL, 1u, 0, 1000, false);
+					wr(cdma, CDMA_CTRL, rd(cdma, CDMA_CTRL) & ~1u);
+					wr(csis2, CSIS_CMN_CTRL, rd(csis2, CSIS_CMN_CTRL) | CMN_SW_RESET);
+					(void)wait_for(csis2, CSIS_CMN_CTRL, CMN_SW_RESET, 0, 100, false);
+
+					wr(csis2, CSIS_INT_MSK0, CSIS_IRQ_MASK0);
+					wr(csis2, CSIS_INT_MSK1, CSIS_IRQ_MASK1);
+					wr(csis2, CSIS_INT_SRC0, rd(csis2, CSIS_INT_SRC0));
+					wr(csis2, CSIS_INT_SRC1, rd(csis2, CSIS_INT_SRC1));
+					wr(csis2, CSIS_CMN_CTRL, (rd(csis2, CSIS_CMN_CTRL) &
+					    ~((3u << CMN_LANES_SHIFT) | (3u << CMN_INTERLEAVE_SHIFT))) |
+					    (3u << CMN_LANES_SHIFT) | (3u << CMN_INTERLEAVE_SHIFT)); /* 4 lanes */
+					wr(csis2, CSIS_PHY_CMN_CTRL, (rd(csis2, CSIS_PHY_CMN_CTRL) & ~(0xfu << PHY_ENABLE_DAT_SHIFT)) |
+					    (0xfu << PHY_ENABLE_DAT_SHIFT));
+					wr(csis2, CSIS_ISP_CONFIG(0), (rd(csis2, CSIS_ISP_CONFIG(0)) & ~0x33ffu) |
+					    (1u << 12) | (HW_FORMAT_RAW10 << 2) | 0);
+					wr(csis2, CSIS_ISP_RESOL(0), (rw_h << 16) | rw_w);
+					wr(csis2, CSIS_ISP_CONFIG(1), (rd(csis2, CSIS_ISP_CONFIG(1)) & ~0x33ffu) |
+					    (1u << 12) | (HW_FORMAT_UNKNOWN << 2) | 1);
+					wr(csis2, CSIS_ISP_RESOL(1), 0);
+					wr(csis2, CSIS_ISP_CONFIG(2), (rd(csis2, CSIS_ISP_CONFIG(2)) & ~0x33ffu) |
+					    (1u << 12) | (HW_FORMAT_EMBEDDED << 2) | 0);
+					wr(csis2, CSIS_ISP_RESOL(2), 0);
+					wr(csis2, CSIS_ISP_CONFIG(3), (rd(csis2, CSIS_ISP_CONFIG(3)) & ~0x33ffu) |
+					    (1u << 12) | (HW_FORMAT_UNKNOWN << 2) | 3);
+					wr(csis2, CSIS_ISP_RESOL(3), 0);
+
+					/* CSI_ID_C M4S4 D-PHY defaults + HSSETTLE=12 */
+					wr(csis2, 0x708, 0x1F4);
+					wr(csis2, 0x70C, 0x800);
+					wr(csis2, 0x710, 0x10001249);
+					wr(csis2, 0x714, 0x500002);
+					wr(csis2, 0x718, 0x9E003E00);
+					wr(csis2, 0x71C, 0x46);
+					wr(csis2, 0x720, 0xC000002C);
+					wr(csis2, 0x728, 0x3FEA);
+					wr(csis2, 0x72C, 0xC0000);
+					wr(csis2, 0x730, 0x140);
+					wr(csis2, CSIS_PHY_CMN_CTRL, (rd(csis2, CSIS_PHY_CMN_CTRL) & 0x0000ffffu) |
+					    (12u << 24) | (1u << 16));
+
+					/* Configure WDMA2 + CDMA */
+					wr(wdma2, DMA_FMT, rd(wdma2, DMA_FMT) & ~0x3fu);
+					wr(wdma2, DMA_RESOL, (rd(wdma2, DMA_RESOL) & ~0x3fffu) | rw_w);
+					wr(wdma2, VCMN + VCMN_OTF_FORMAT, rd(wdma2, VCMN + VCMN_OTF_FORMAT) & ~3u);
+					wr(wdma2, VCMN + VCMN_DATA_CTRL, rd(wdma2, VCMN + VCMN_DATA_CTRL) | 1u);
+					for (uint32_t vc = 1; vc < 4; vc++) {
+						wr(wdma2, vc * 0x100u + DMA_CTRL, rd(wdma2, vc * 0x100u + DMA_CTRL) | DMA_ON);
+					}
+					wr(wdma2, VCMN + VCMN_INT_MASK, VCMN_IRQ_MASK);
+					wr(wdma2, VCMN + VCMN_INT_SRC, rd(wdma2, VCMN + VCMN_INT_SRC));
+					dma_common();
+					memset((void *)buffer, CANARY, rw_bytes);
+					cache_flush(buffer, rw_bytes);
+					wr(wdma2, DMA_CTRL, rd(wdma2, DMA_CTRL) & ~DMA_FRAMEPTR_MASK);
+					for (uint32_t i = 0; i < 8; i++) {
+						wr(wdma2, DMA_ADDR(i), (uint32_t)buffer_pa);
+					}
+					wr(wdma2, VCMN + VCMN_INT_SRC, rd(wdma2, VCMN + VCMN_INT_SRC));
+					wr(wdma2, DMA_CTRL, (rd(wdma2, DMA_CTRL) & ~DMA_ON) | DMA_UPDT_PTR_EN);
+
+					/* Enable CSIS2 link */
+					wr(csis2, CSIS_CMN_CTRL, rd(csis2, CSIS_CMN_CTRL) | CMN_UPDATE_SHADOW);
+					wr(csis2, CSIS_CMN_CTRL, rd(csis2, CSIS_CMN_CTRL) & ~CMN_PHY_SEL);
+					wr(csis2, CSIS_PHY_CMN_CTRL, rd(csis2, CSIS_PHY_CMN_CTRL) | PHY_ENABLE_CLK);
+					wr(csis2, CSIS_CMN_CTRL, rd(csis2, CSIS_CMN_CTRL) & ~CMN_QCHANNEL_EN);
+					wr(csis2, CSIS_CMN_CTRL, rd(csis2, CSIS_CMN_CTRL) | CMN_CSI_EN);
+
+					/* S5K3M3 stream on: 0x0100 = 0x0100 */
+					uint8_t son[4] = { 0x01, 0x00, 0x01, 0x00 };
+					uint8_t soff[4] = { 0x01, 0x00, 0x00, 0x00 };
+					uint8_t fc = 0xff, fc_reg[2] = { 0x00, 0x05 };
+					(void)hakios_hsi2c_message(&tele_sensor_bus, 0x2D, false, son, 4, true);
+
+					bool got_end = false;
+					for (unsigned ms = 0; ms < 500; ms += 5) {
+						delay_for_interval(5, NSEC_PER_MSEC);
+						if (rd(wdma2, VCMN + VCMN_INT_SRC) & DMA_FRM_END0) {
+							got_end = true;
+							break;
+						}
+					}
+					if (hakios_hsi2c_message(&tele_sensor_bus, 0x2D, false, fc_reg, 2, false) == 0) {
+						(void)hakios_hsi2c_message(&tele_sensor_bus, 0x2D, true, &fc, 1, true);
+					}
+					say("exynos_camera: tele-step5: fc=%#x, got_end=%d, CSIS2 PHY_STATUS=%#x INT0=%#x INT1=%#x FRM=%u; "
+					    "WDMA2 ACT=%#x ISRC=%#x ERR=%#x\n",
+					    fc, got_end ? 1 : 0, rd(csis2, CSIS_PHY_STATUS), rd(csis2, CSIS_INT_SRC0),
+					    rd(csis2, CSIS_INT_SRC1), rd(csis2, CSIS_FRM_CNT_CH0), rd(wdma2, DMA_ACT_CTRL),
+					    rd(wdma2, VCMN + VCMN_INT_SRC), rd(wdma2, VCMN + VCMN_ERR_CODE));
+
+					/* Stop sensor + WDMA2 + CSIS2 */
+					(void)hakios_hsi2c_message(&tele_sensor_bus, 0x2D, false, soff, 4, true);
+					wr(wdma2, DMA_CTRL, (rd(wdma2, DMA_CTRL) & ~DMA_UPDT_PTR_EN) | DMA_ON);
+					(void)wait_for(wdma2, DMA_ACT_CTRL, DMA_ON, 0, 50000, false);
+					wr(csis2, CSIS_PHY_CMN_CTRL, rd(csis2, CSIS_PHY_CMN_CTRL) &
+					    ~(PHY_ENABLE_CLK | (0xfu << PHY_ENABLE_DAT_SHIFT)));
+					wr(csis2, CSIS_CMN_CTRL, (rd(csis2, CSIS_CMN_CTRL) & ~CMN_CSI_EN) | CMN_QCHANNEL_EN);
+					wr(csis2, CSIS_CMN_CTRL, rd(csis2, CSIS_CMN_CTRL) | CMN_SW_RESET);
+					(void)wait_for(csis2, CSIS_CMN_CTRL, CMN_SW_RESET, 0, 100, false);
+
+					/* Check memory changes & center 64x64 patch */
+					cache_flush(buffer, rw_bytes);
+					uint32_t changed = 0, last = 0;
+					for (uint32_t i = 0; i < rw_bytes; i += 8) {
+						uint64_t w = *(const volatile uint64_t *)(buffer + i);
+						if (w != 0xA5A5A5A5A5A5A5A5ULL) {
+							changed += 8;
+							last = i + 8;
+						}
+					}
+					if (changed != 0) {
+						uint64_t sum = 0;
+						uint32_t lo = 1023, hi = 0, n = 0;
+						for (uint32_t y = rw_h / 2 - 32; y < rw_h / 2 + 32; y++) {
+							const uint8_t *line = (const uint8_t *)(buffer + (uint64_t)y * rw_lb);
+							for (uint32_t x = rw_w / 2 - 32; x < rw_w / 2 + 32; x++) {
+								uint32_t p = ((uint32_t)line[2 * x] | ((uint32_t)line[2 * x + 1] << 8)) & 0x3ff;
+								sum += p;
+								lo = p < lo ? p : lo;
+								hi = p > hi ? p : hi;
+								n++;
+							}
+						}
+						say("exynos_camera: tele-step5: MEMORY CHANGED %u bytes (last %u): 64x64 patch mean %llu.%02llu (%u..%u)\n",
+						    changed, last, sum / n, (sum % n) * 100 / n, lo, hi);
+					} else {
+						say("exynos_camera: tele-step5: 0 bytes changed in buffer\n");
+					}
+
+					if ((rst2_was & 2u) == 0) {
+						wr(sysreg_isppre, dphy_reset_off, rd(sysreg_isppre, dphy_reset_off) & ~2u);
+					}
+					if ((iso2_was & 1u) == 0) {
+						wr(pmu, 0x0710, rd(pmu, 0x0710) & ~1u);
+					}
+				}
+				isp_down();
+			}
+		}
+	}
+
+down:
+	pin_out(peric1 + tele_mclk_bank, tele_mclk_pin, false);
+	pin_out(peric1 + tele_rst_bank, tele_rst_pin, false);
+	pin_out(peric1 + tele_ois_bank, tele_ois_pin, false);
+	for (uint32_t p = 4; p < 8; p++) {
+		pin_function(peric1 + 0x060, p, 0); /* gpc2-4..7 back to inputs */
+	}
+	pin_out(peric1 + tele_2p8_bank, tele_2p8_pin, false);
+	pin_out(peric1 + tele_1p0_bank, tele_1p0_pin, false);
+	pin_out(peric0 + tele_af_bank, tele_af_pin, false);
+	spin_us(1000);
+	pin_out(peric0 + tele_io_bank, tele_io_pin, false);
+	for (int i = 2; i >= 0; i--) {
+		uint32_t idx = ois_idxs[i];
+		if (omine[i]) {
+			bool was_broken = broken;
+			broken = false;
+			if (pmic_put(rear_ldos[idx].reg, rear_ldos[idx].vsel, rear_ldos[idx].name)) {
+				omine[i] = false;
+			}
+			broken = broken || was_broken;
+		}
+	}
+	buck2_off();
+	wr(cmu_top, cis0_gate, cis0_gate_found);
+	wr(cmu_top, cis0_qch, cis0_qch_found);
+	wr(cmu_top, cis0_div, cis0_div_found);
+	wr(cmu_top, cis0_mux, cis0_mux_found);
+	say("exynos_camera: tele-probe: powered down cleanly\n");
+}
+
 static void
 camera_thread(void *arg, __unused wait_result_t result)
 {
@@ -3040,6 +5072,13 @@ camera_thread(void *arg, __unused wait_result_t result)
 	if (stream) {
 		look_pins("1");
 		if (look_supplies()) {
+			if (is_8895 && cam_rear_probe) {
+				if (cam_rear_probe == 3) {
+					rear_tele_probe_8895();
+				} else {
+					rear_probe_8895();
+				}
+			}
 			s9dev_make();
 			__atomic_store_n(&shot_ready, 1, __ATOMIC_RELEASE);
 			stream_live = 1;
@@ -3109,6 +5148,9 @@ hakios_exynos_camera_init(void)
 
 		if (PE_parse_boot_arg_str("loader_platform", plat, sizeof(plat)) && strcmp(plat, "greatlte") == 0) {
 			is_8895 = true;
+			cam_ondemand = 1;
+			cam_full = 1;
+			cam_flip = 1;
 			ipclk = 26;
 			cam_ispdiv = 0;
 			gpio_peric0_pa = 0x104D0000UL;
@@ -3128,6 +5170,7 @@ hakios_exynos_camera_init(void)
 			cis1_qch = 0x3008;
 
 			pmic_bus.regs_pa = 0x10900000;          /* hsi2c_25: USI10_0 */
+			pmic_bus.lock = hakios_hsi2c_shared_lock();  /* the flashlight describes this controller too */
 			pmic_bus.usi_mode_pa = 0x10821020;
 			pmic_bus.usi_mode = 3;
 			pmic_bus.gates[0] = 0x20B4;
@@ -3177,14 +5220,42 @@ hakios_exynos_camera_init(void)
 	if (ipclk < 26 || ipclk > 400) {
 		ipclk = 400;
 	}
-	pmic_bus.ipclk_mhz = sensor_bus.ipclk_mhz = ipclk;
-	PE_parse_boot_argn("cam_s9_exp", &cam_exp, sizeof(cam_exp));
-	PE_parse_boot_argn("cam_s9_gain", &cam_gain, sizeof(cam_gain));
-	if (cam_gain < 0x20 || cam_gain > 0x200) {
-		cam_gain = 0x40;
+	pmic_bus.ipclk_mhz = sensor_bus.ipclk_mhz = af_bus.ipclk_mhz = ipclk;
+	bool had_exp = PE_parse_boot_argn("cam_s9_exp", &cam_exp, sizeof(cam_exp));
+	if (!PE_parse_boot_argn("cam_s9_gain", &cam_gain, sizeof(cam_gain)) || cam_gain < 0x20 || cam_gain > 0x200) {
+		cam_gain = 0x60;
 	}
 	PE_parse_boot_argn("cam_s9_pack12", &cam_pack12, sizeof(cam_pack12));
-	PE_parse_boot_argn("cam_s9_bayer", &cam_bayer, sizeof(cam_bayer));
+	PE_parse_boot_argn("cam_s9_full", &cam_full, sizeof(cam_full));
+	if (cam_full) {
+		if (!had_exp) {
+			cam_exp = 2000;
+		}
+		frame_w = 3264;
+		frame_h = 2448;
+		line_bytes = frame_w * 2;
+		ring_slots = 2;
+		slot_bytes = 16u << 20;
+		mode_lines = 0x0A5C;
+		cam_line_ns = 12569;
+		hssettle_8895 = 15;
+	}
+	PE_parse_boot_argn("cam_s9_flip", &cam_flip, sizeof(cam_flip));
+	cam_flip &= 3u;
+	if (!PE_parse_boot_argn("cam_s9_bayer", &cam_bayer, sizeof(cam_bayer))) {
+		cam_bayer = (1u ^ cam_flip) & 3u;
+	}
+	front_flip = cam_flip;
+	front_bayer = cam_bayer;
+	front_exp = cam_exp;
+	front_gain = cam_gain;
+	PE_parse_boot_argn("cam_s9_rear_flip", &rear_flip, sizeof(rear_flip));
+	rear_flip &= 3u;
+	rear_bayer = (1u ^ rear_flip) & 3u;
+	if (is_8895) {
+		active_sensor = asked_sensor = 1;
+	}
+	apply_sensor_config(active_sensor);
 	PE_parse_boot_argn("cam_s9_stride", &cam_stride, sizeof(cam_stride));
 	PE_parse_boot_argn("cam_s9_ispdiv", &cam_ispdiv, sizeof(cam_ispdiv));
 	if (cam_ispdiv > 15) {
@@ -3192,6 +5263,8 @@ hakios_exynos_camera_init(void)
 	}
 	PE_parse_boot_argn("cam_s9_probe", &cam_probe, sizeof(cam_probe));
 	PE_parse_boot_argn("cam_s9_mmu_probe", &cam_mmu_probe, sizeof(cam_mmu_probe));
+	PE_parse_boot_argn("cam_s9_ondemand", &cam_ondemand, sizeof(cam_ondemand));
+	PE_parse_boot_argn("cam_s9_rear_probe", &cam_rear_probe, sizeof(cam_rear_probe));
 	{
 		uint32_t addr = 0;
 

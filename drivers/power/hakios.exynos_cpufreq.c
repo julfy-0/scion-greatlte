@@ -179,7 +179,7 @@ static struct cluster {
 	uint32_t cur;                   /* kHz, as read back, or as asked when the APM says 0 */
 	bool asked;                     /* cur is the rate asked for: the APM's FREQ_GET said 0 */
 	uint32_t measured;              /* MHz, measure_mhz()'s last (0: not measured) */
-	uint32_t load, online, low_windows;
+	uint32_t load, online, active_cores, low_windows;
 	uint32_t load_sum, windows;     /* this second's */
 	uint32_t lowest;                /* the slowest level at or above the device tree's min-freq: as low as the heat takes it */
 	uint32_t changes, errors;
@@ -195,16 +195,25 @@ static const uint32_t big_dt[] = {
 	2886000, 2860000, 2704000, 2652000, 2496000, 2314000, 2106000, 2002000, 1924000, 1794000, 1690000, 1586000, 1469000,
 	1261000, 1170000, 1066000, 962000, 858000, 741000, 650000, 598000,
 };
+static const uint32_t lit_8895_dt[] = {
+	1690000, 1456000, 1248000, 1066000, 949000, 832000, 715000, 598000, 455000,
+};
+static const uint32_t big_8895_dt[] = {
+	2314000, 2210000, 2106000, 1950000, 1807000, 1690000, 1560000, 1456000, 1261000, 1170000, 1066000, 962000, 858000, 741000,
+};
 
 static uint32_t window_ms = 40, log_seconds = 1, target_load = TARGET_LOAD, down_windows = DOWN_WINDOWS;
+static bool gov_is_8895;
+static bool gov_display_asleep;
 
 /*
  * The boosts (see the head). The stamps and counts are written by the touch screen's thread and the display's presenter,
  * read by this file's thread: plain 64- and 32-bit atomics, no lock. boost_event is what the thread waits on.
  */
-static uint32_t boost_ms = 300, frame_ms = 100;
+static uint32_t boost_ms = 200, frame_ms = 100;
 static uint64_t boost_span, frame_span;         /* the same in mach_absolute_time units */
-static uint64_t touch_last, frame_last;         /* the last finger event's and frame's time (0: none yet) */
+static uint64_t touch_last, frame_last, frame_prev; /* the last finger event's and frame's time (0: none yet) */
+static uint64_t frame_gap_max;                  /* max gap between frames to treat as motion (>=18 fps on 8895) */
 static uint32_t touch_count, frame_count;       /* this second's, for the summary */
 static uint32_t boost_raises;                   /* this second's: times a boost raised a cluster's rate */
 static bool gov_running;
@@ -243,9 +252,24 @@ hakios_exynos_cpufreq_frame(void)
 		return;
 	}
 	now = mach_absolute_time();
-	before = __atomic_exchange_n(&frame_last, now, __ATOMIC_RELEASE);
 	__atomic_fetch_add(&frame_count, 1, __ATOMIC_RELAXED);
+	if (gov_is_8895 && frame_gap_max != 0) {
+		uint64_t prev = __atomic_exchange_n(&frame_prev, now, __ATOMIC_ACQ_REL);
+		if (prev == 0 || now - prev > frame_gap_max) {
+			return;
+		}
+	}
+	before = __atomic_exchange_n(&frame_last, now, __ATOMIC_RELEASE);
 	if (!boost_on(before, frame_span, now)) {
+		(void)thread_wakeup_prim((event_t)&boost_event, FALSE, THREAD_AWAKENED);
+	}
+}
+
+void
+hakios_exynos_cpufreq_display(bool asleep)
+{
+	__atomic_store_n(&gov_display_asleep, asleep, __ATOMIC_RELEASE);
+	if (__atomic_load_n(&gov_running, __ATOMIC_ACQUIRE)) {
 		(void)thread_wakeup_prim((event_t)&boost_event, FALSE, THREAD_AWAKENED);
 	}
 }
@@ -278,6 +302,8 @@ frame_big_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused
 SYSCTL_PROC(_kern_hakios, OID_AUTO, gov_frame_big, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
     frame_big_sysctl, "I", "the M3s' floor while frames come, kHz (gov_frame_big=; 0: none)");
 
+extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+
 static uint64_t idle_before[MAX_CPUS];
 static bool ever_idle[MAX_CPUS];
 
@@ -291,7 +317,7 @@ ever_idle_cpu(unsigned int i)
 static uint32_t
 big_online_limit(uint32_t online)
 {
-	return online <= 2 ? 2314000 : 1794000;
+	return online <= 2 ? 2314000 : (gov_is_8895 ? 1950000 : 1794000);
 }
 
 /* the slowest level at or above khz (the fastest when none is) */
@@ -324,7 +350,7 @@ ceiling_now(struct cluster *c)
 	uint32_t max = c->ceiling;
 
 	if (c == &clusters[1]) {
-		max = MIN(max, big_online_limit(c->online));
+		max = MIN(max, big_online_limit(gov_is_8895 ? c->active_cores : c->online));
 		if (c->temp_mc == NOT_READ_MC) {
 			max = MIN(max, NO_TEMP_BIG_MAX);
 		}
@@ -404,6 +430,11 @@ dvfs_request(uint32_t index, uint32_t khz, uint32_t answer[4])
 static void
 read_back(struct cluster *c, uint32_t asked)
 {
+	if (gov_is_8895) {
+		c->cur = asked;
+		c->asked = true;
+		return;
+	}
 	uint32_t got = 0;
 	int e = hakios_acpm_dvfs_get(c->index, &got);
 
@@ -503,6 +534,7 @@ measure(uint64_t span)
 
 	clusters[0].load = clusters[1].load = 0;
 	clusters[0].online = clusters[1].online = 0;
+	clusters[0].active_cores = clusters[1].active_cores = 0;
 	for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS; i++) {
 		uint32_t aff = (topology->cpus[i].phys_id >> 8) & 0xff;
 		uint64_t idle = 0, busy;
@@ -520,21 +552,25 @@ measure(uint64_t span)
 		if (c == NULL || !ever_idle[i]) {
 			continue;
 		}
+		uint32_t pct = (uint32_t)(100 * busy / span);
 		c->online++;
-		c->load = MAX(c->load, (uint32_t)(100 * busy / span));
+		if (pct >= 15) {
+			c->active_cores++;
+		}
+		c->load = MAX(c->load, pct);
 	}
 }
-
-extern bool hakios_s6e3ha8_asleep(void);
 
 static void
 decide(struct cluster *c, uint64_t now)
 {
-	bool doze = hakios_s6e3ha8_asleep();
+	bool doze = __atomic_load_n(&gov_display_asleep, __ATOMIC_ACQUIRE);
 	uint32_t max = ceiling_now(c), floor = c->floor, want, target;
 
 	if (doze) {
-		uint32_t doze_cap = c->index == 2 ? 832000 : 741000;
+		uint32_t doze_cap = gov_is_8895
+			? (c == &clusters[0] ? 715000 : 741000)
+			: (c->index == 2 ? 832000 : 741000);
 		max = MIN(max, c->levels[level_at_most(c, doze_cap)]);
 		floor = c->levels[c->n - 1];
 	}
@@ -552,7 +588,7 @@ decide(struct cluster *c, uint64_t now)
 	target = MAX(want, floor);
 	target = MAX(target, c->boost_floor);
 	target = MIN(target, max);
-	if (target < c->cur && c->cur <= max) {
+	if (!doze && target < c->cur && c->cur <= max) {
 		if (++c->low_windows < down_windows) {
 			return;
 		}
@@ -627,8 +663,12 @@ summary(uint64_t seconds)
 	uint64_t now;
 	bool touched, framed;
 
-	l->measured = measure_mhz(l);
-	b->measured = measure_mhz(b);
+	if (__atomic_load_n(&gov_display_asleep, __ATOMIC_ACQUIRE)) {
+		l->measured = b->measured = 0;
+	} else {
+		l->measured = measure_mhz(l);
+		b->measured = measure_mhz(b);
+	}
 	temp_text(tb, sizeof(tb), b->temp_mc);
 	temp_text(tl, sizeof(tl), l->temp_mc);
 	snprintf(ml, sizeof(ml), l->measured ? "%u" : "?", l->measured);
@@ -662,19 +702,33 @@ gov_thread(void *arg __unused, wait_result_t wr __unused)
 		bool tried = false;
 
 		/*
-		 * The window waited out, but woken by a boost (hakios_exynos_cpufreq_touch/frame) to raise a cluster at once. The
-		 * wait is asserted before the check, so a wakeup between the two is not lost: it ends the wait at once.
+		 * The window waited out, but woken by a boost (hakios_exynos_cpufreq_touch/frame) or display wake/sleep
+		 * (hakios_exynos_cpufreq_display) to act at once. The wait is asserted before the check, so a wakeup
+		 * between the two is not lost: it ends the wait at once.
 		 */
-		nanoseconds_to_absolutetime((uint64_t)window_ms * NSEC_PER_MSEC, &window);
+		bool asleep = __atomic_load_n(&gov_display_asleep, __ATOMIC_ACQUIRE);
+		nanoseconds_to_absolutetime((uint64_t)(asleep ? 1000 : window_ms) * NSEC_PER_MSEC, &window);
 		deadline = then + window;
 		while ((now = mach_absolute_time()) < deadline) {
+			bool cur_asleep = __atomic_load_n(&gov_display_asleep, __ATOMIC_ACQUIRE);
+			if (cur_asleep != asleep) {
+				asleep = cur_asleep;
+				break;
+			}
 			(void)assert_wait_deadline((event_t)&boost_event, THREAD_UNINT, deadline);
-			if (!tried && boost_due(now)) {
+			if (__atomic_load_n(&gov_display_asleep, __ATOMIC_ACQUIRE) != asleep) {
+				(void)thread_wakeup_prim((event_t)&boost_event, FALSE, THREAD_AWAKENED);
+			} else if (!asleep && !tried && boost_due(now)) {
 				(void)thread_wakeup_prim((event_t)&boost_event, FALSE, THREAD_AWAKENED);
 			}
 			(void)thread_block(NULL);
 			now = mach_absolute_time();
-			if (boost_due(now)) {
+			cur_asleep = __atomic_load_n(&gov_display_asleep, __ATOMIC_ACQUIRE);
+			if (cur_asleep != asleep) {
+				asleep = cur_asleep;
+				break;
+			}
+			if (!asleep && boost_due(now)) {
 				/* (not woken by itself again this window: a request the APM refused waits for the next) */
 				tried = true;
 				boost(now);
@@ -689,7 +743,8 @@ gov_thread(void *arg __unused, wait_result_t wr __unused)
 		}
 		decide(&clusters[0], now);
 		decide(&clusters[1], now);
-		if (log_seconds != 0 && now - last_log >= log_every) {
+		uint64_t eff_log = __atomic_load_n(&gov_display_asleep, __ATOMIC_ACQUIRE) ? log_every * 10 : log_every;
+		if (log_seconds != 0 && now - last_log >= eff_log) {
 			last_log = now;
 			absolutetime_to_nanoseconds(now - start, &ns);
 			summary(ns / NSEC_PER_SEC);
@@ -704,7 +759,7 @@ cluster_setup(struct cluster *c, uint32_t asked_max, uint32_t asked_min, uint32_
 	char line[256];
 	int at;
 
-	c->n = hakios_acpm_dvfs_table(c->index, c->levels, uv, LEVELS_MOST, say);
+	c->n = gov_is_8895 ? 0 : hakios_acpm_dvfs_table(c->index, c->levels, uv, LEVELS_MOST, say);
 	if (c->n > 0) {
 		at = snprintf(line, sizeof(line), "cpufreq_gov: %s: the APM's table (DVFS %u), kHz/uV:", c->name, c->index);
 		for (uint32_t l = 0; l < c->n && at < (int)sizeof(line) - 20; l++) {
@@ -730,13 +785,18 @@ cluster_setup(struct cluster *c, uint32_t asked_max, uint32_t asked_min, uint32_
 bool
 hakios_exynos_cpufreq_gov_start(void)
 {
+	char plat[32] = "";
+	bool is_8895 = PE_parse_boot_arg_str("loader_platform", plat, sizeof(plat)) && strcmp(plat, "greatlte") == 0;
 	uint32_t on = 0, value = 0, lit_max = 0, lit_min = 0, big_max = 0, big_min = 0;
-	uint32_t touch_big = 1469000, touch_lit = 1690000, frame_big = 1261000;
+	uint32_t touch_big = is_8895 ? 1950000 : 1469000;
+	uint32_t touch_lit = is_8895 ? 1248000 : 1690000;
+	uint32_t frame_big = is_8895 ? 1690000 : 1261000;
 	thread_t thread;
 
 	if (!PE_parse_boot_argn("cpufreq_gov", &on, sizeof(on)) || on == 0) {
 		return false;
 	}
+	gov_is_8895 = is_8895;
 	if (PE_parse_boot_argn("cpufreq_gov_ms", &value, sizeof(value)) && value >= 20 && value <= 200) {
 		window_ms = value;
 	}
@@ -774,34 +834,47 @@ hakios_exynos_cpufreq_gov_start(void)
 	}
 	nanoseconds_to_absolutetime((uint64_t)boost_ms * NSEC_PER_MSEC, &boost_span);
 	nanoseconds_to_absolutetime((uint64_t)frame_ms * NSEC_PER_MSEC, &frame_span);
+	if (is_8895) {
+		nanoseconds_to_absolutetime(55ull * NSEC_PER_MSEC, &frame_gap_max);
+	}
 	if (!hakios_acpm_init(say)) {
 		say("cpufreq_gov: no ACPM: not started (and the fixed rates not set either)\n");
 		return true;
 	}
-	char plat[32] = "";
-	bool is_8895 = PE_parse_boot_arg_str("loader_platform", plat, sizeof(plat)) && strcmp(plat, "greatlte") == 0;
 	if (is_8895) {
-		hot_cut_mc = 87000;
+		hot_cut_mc = 85000;
+		clusters[0] = (struct cluster){ .name = "lit", .zone = "kern.hakios.temp.little_mc", .tmu_zone = 1,
+			                        .index = 0x0B040003u, .affinity = 1, .control_mc = 76000,
+			                        .dt_min = 455000, .dt_max = 1690000, .dt_levels = lit_8895_dt,
+			                        .n_dt_levels = sizeof(lit_8895_dt) / sizeof(lit_8895_dt[0]) };
+		clusters[1] = (struct cluster){ .name = "big", .zone = "kern.hakios.temp.big_mc", .tmu_zone = 0,
+			                        .index = 0x0B040002u, .affinity = 0, .control_mc = 80000,
+			                        .dt_min = 741000, .dt_max = 2314000, .dt_levels = big_8895_dt,
+			                        .n_dt_levels = sizeof(big_8895_dt) / sizeof(big_8895_dt[0]) };
+	} else {
+		clusters[0] = (struct cluster){ .name = "lit", .zone = "kern.hakios.temp.little_mc", .tmu_zone = 1,
+			                        .index = 2, .affinity = 0, .control_mc = 81000,
+			                        .dt_min = 455000, .dt_max = 1950000, .dt_levels = lit_dt,
+			                        .n_dt_levels = sizeof(lit_dt) / sizeof(lit_dt[0]) };
+		clusters[1] = (struct cluster){ .name = "big", .zone = "kern.hakios.temp.big_mc", .tmu_zone = 0,
+			                        .index = 3, .affinity = 1, .control_mc = 84000,
+			                        .dt_min = 650000, .dt_max = 2314000, .dt_levels = big_dt,
+			                        .n_dt_levels = sizeof(big_dt) / sizeof(big_dt[0]) };
 	}
-	clusters[0] = (struct cluster){ .name = "lit", .zone = "kern.hakios.temp.little_mc", .tmu_zone = 1, .index = 2, .affinity = 0,
-		                        .control_mc = 81000, .dt_min = 455000, .dt_max = 1950000, .dt_levels = lit_dt,
-		                        .n_dt_levels = sizeof(lit_dt) / sizeof(lit_dt[0]) };
-	clusters[1] = (struct cluster){ .name = "big", .zone = "kern.hakios.temp.big_mc", .tmu_zone = 0, .index = 3, .affinity = 1,
-		                        .control_mc = 84000, .dt_min = 650000, .dt_max = 2314000, .dt_levels = big_dt,
-		                        .n_dt_levels = sizeof(big_dt) / sizeof(big_dt[0]) };
-	cluster_setup(&clusters[0], lit_max, lit_min, 1794000, is_8895 ? 949000 : 1053000);
-	cluster_setup(&clusters[1], big_max, big_min, 1794000, 650000);
+	cluster_setup(&clusters[0], lit_max, lit_min, is_8895 ? 1690000 : 1794000, is_8895 ? 455000 : 1053000);
+	cluster_setup(&clusters[1], big_max, big_min, is_8895 ? 2314000 : 1794000, is_8895 ? 741000 : 650000);
 	clusters[0].touch_khz = touch_lit;
 	clusters[1].touch_khz = touch_big;
 	clusters[1].frame_khz = frame_big;
 	for (int i = 0; i < 2; i++) {
 		struct cluster *c = &clusters[i];
 		uint32_t found = 0;
-		int e = hakios_acpm_dvfs_get(c->index, &found);
+		int e = is_8895 ? 0 : hakios_acpm_dvfs_get(c->index, &found);
 
 		c->cur = e == 0 ? found : 0;
-		say("cpufreq_gov: %s (DVFS %u): %u to %u kHz, now %u kHz (%d)%s\n", c->name, c->index, c->floor, c->ceiling,
-		    c->cur, e, i == 1 ? "; and by M3s online: 1-2 2314000, 3-4 1794000; 1794000 without temperatures" : "");
+		say("cpufreq_gov: %s (DVFS 0x%x): %u to %u kHz, now %u kHz (%d)%s\n", c->name, c->index, c->floor, c->ceiling,
+		    c->cur, e, i == 1 ? (is_8895 ? "; and by big active cores: 1-2 2314000, 3-4 1950000; 1794000 without temperatures" :
+		    "; and by big active cores: 1-2 2314000, 3-4 1794000; 1794000 without temperatures") : "");
 		if (c->cur == 0) {
 			/* (not said: the ceiling is asked for, and from then on the rate is the one asked for) */
 			set_rate(c, c->levels[level_at_most(c, c->ceiling)], c->ceiling);
@@ -819,5 +892,15 @@ hakios_exynos_cpufreq_gov_start(void)
 	}
 	thread_deallocate(thread);
 	__atomic_store_n(&gov_running, true, __ATOMIC_RELEASE);
+	if (is_8895) {
+		vm_offset_t pmu = ml_io_map(0x16480000UL, 0x3000);
+		if (pmu != 0) {
+			uint32_t cseq = *(volatile uint32_t *)(pmu + 0x0200);
+			uint32_t arm0 = *(volatile uint32_t *)(pmu + 0x2008);
+			uint32_t kfc0 = *(volatile uint32_t *)(pmu + 0x2808);
+			say("exynos8895: pmu: CENTRAL_SEQ_CFG=%#x ARM_CORE0_OPT=%#x KFC_CORE0_OPT=%#x\n",
+			    cseq, arm0, kfc0);
+		}
+	}
 	return true;
 }

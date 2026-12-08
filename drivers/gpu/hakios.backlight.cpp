@@ -278,6 +278,14 @@ hakios_backlight_publish(IOService * display)
 	/* (until something is set, the panel's level if it was set at start, else the top of the range) */
 	value = gPanelLevel >= 0 ? (uint32_t) ((gPanelLevel * BACKLIGHT_MAX + 127) / 255) : BACKLIGHT_MAX;
 	backlight->publishParameters(value);
+	{
+		uint32_t wp = 1;
+		OSData * wpd = OSData::withBytes(&wp, sizeof(wp));
+		if (wpd != NULL) {
+			backlight->setProperty("default-whitepoint-type", wpd);
+			wpd->release();
+		}
+	}
 	if (!backlight->attach(display)) {
 		backlight->release();
 		return;

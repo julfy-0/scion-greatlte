@@ -3,6 +3,33 @@
 What changed, newest first. One line a change: the part of the system, then what is different for whoever runs it.
 The commits say how; `docs/` says why.
 
+## 2026-12-08
+
+- In-app sign-ins (`SpringBoard` / `FrontBoard`): hooked `FBSystemService` (`_isTrustedRequest:forCaller:fromClient:forBundleInfo:withOptions:fatalError:` and `_isAllowListedLaunchSuspendedApp:`) in `userland/src/inject_sb.c` to allow system ViewServices (`*ViewService*`, `com.apple.SafariViewService`, `com.apple.AuthenticationServicesUI`, `com.apple.AppSSOUIService`), resolving `FBSOpenApplicationErrorDomain Code=3` ("Un-trusted clients may not open applications in the background.") and unblocking `ASWebAuthenticationSession` / `SFSafariViewController` sign-in flows (verified in YouTube and YouTube Music).
+- Night Shift GPU blit fix (`userland/src/eagl.c`): replaced the in-place `apply_night_shift()` pass with a `#version 300 es` `gl_VertexID` + `texelFetch` blit (`night_shift_blit()`) in `target_to_surface()` and inverse (`1/r, 1/g, 1/b`) in `mirror_to_texture()`, keeping `image->texture` untinted and eliminating red compounding artifacts and VBO/vertex-attrib clobbering.
+- Native Night Shift UI integration: hooked `CBBlueLightClient` in `userland/src/inject_sb.c` for the Control Center toggle, backed by `kern.hakios.night_shift`.
+- `HakiosControl.app`: removed the redundant Refresh Status and Night Shift buttons (`userland/src/control_app.m`).
+- Exynos 8895 MFC v11 hardware video decode (`mfc=5`, `mfc_zc=1`): fixed zero-copy IOSurface frame stutter by adding `hakios_surface_bump_seed()` (`xnu/files/iokit/Kernel/MiniIOSurface.cpp`) called on `HAKIOS_MFC_DECODE` in `drivers/gpu/hakios.exynos_mfc.c` so `eagl.c` refreshes reused `CVPixelBufferPool` textures, and fixed `finish_delayed()` drain spin by treating `H2R_LAST_FRAME` + `D_DISPLAY_STATUS & 7 == 3` as `finished`. Enabled `mfc=5` in `devices/greatlte/configs/greatlte.config` (`CONFIG_MFC=5`) and `devices/greatlte/mkimage.sh` (`DEFAULT_DAILY_ARGS`); verified smooth playback in YouTube and Safari (active BOOT `xnu-greatlte-power.img`, `sha256=0db9dcad8b61ce624abed9b9b7422fb6e1b22e29577c66bf85d8c0e9d229a8a9`).
+
+## 2026-12-04
+
+- Doze & power tuning (`greatlte`): tightened 8895 Doze CPU caps (`715`/`741` MHz), `1000 ms` Doze polling, and `455` MHz `lit` awake floor (`drivers/power/hakios.exynos_cpufreq.c`); `250 ms` touch span and level-1 touch boost (`drivers/gpu/hakios.mali.c`); Wi-Fi `PM_FAST (200 ms)` on join (`wifi/lx/brcmfmac/lx_cfg.c`); `1000 ms` asleep VSync backoff (`MiniIOMobileFramebuffer.cpp`); `15 s` Doze fuel-gauge polling and 0 Hz event-driven idle `haptic_thread` (`drivers/power/hakios.max77705.c`).
+- `HakiosControl.app`: added `CTLFLAG_ANYBODY` to `kern.exec_inject` (`xnu/hakios.patch`), fixed `onToggle:` group trimming + error alert, persisted OpenGL ES injection toggles to `/var/mobile/Library/Preferences/com.hakios.eagl_apps` (applied at boot by `userland/src/init.c`), and added live 2s auto-refresh + Exynos 8895 SoC thermal readout (`userland/src/control_app.m`).
+- Display & sensors: added `15 ms` cached ALS wake repost on `ReportInterval: 0 -> >0` (`userland/src/inject.c`), plus `SetMatrix` (`55`) / `GetMatrix` (`54`) / `GammaTable` (`17`/`27`) and `kern.hakios.display_cm` sysctls (`MiniIOMobileFramebuffer.cpp`).
+- Build guard: `devices/greatlte/mkimage.sh` now verifies `.apfs` ramdisks contain `/fw/brcmfmac4361b0-pcie.bin` and `/fw/bcm4361B0.hcd`.
+- Audit findings & next goals: S-Boot EL3 returns `NOT_SUPPORTED` (`-1`) for PSCI `VERSION`/`FEATURES`; `mfc=5` hardware decode (`640x368`) caused video corruption in Safari (reverted pending NV12 plane/stride fix); zero multi-layer swaps seen in `MiniIOMobileFramebuffer`.
+
+## 2026-12-01
+
+- greatloader (`HakiosControl.app`): new "OpenGL ES injection…" picker with per-app checkboxes (enable + disable), app permissions (executable name, bundle ID, minimum iOS, required device capabilities, signature), and live `kern.bootargs` / `kern.exec_inject`; "Show injection" dumps the sysctl. Removed the earlier redundant text-field and "Add OpenGL ES injection" button. `kern.exec_inject` is root-writable, so injection can be changed at runtime without a BOOT rebuild; relaunch the target app to apply.
+- OpenGL ES validation: `libhakios-eagl.dylib` now confirmed injected into Geometry Dash (`GeometryJump`) and Balatro (`Balatro`, LÖVE2D) — both launch; rendering is still garbled/black with `0` GL errors (ASTC `0x93b0` decode unverified). App Library background blur works; the folder tile is still grayish.
+- Tap Tap 4 test scaffolding (a stripped app bundled in `root.apfs` and a temporary `jb_seed.c` copy) fully reverted; the persisted `/private/var/jb/Applications/Tap Tap 4.app` was removed and unregistered via `log_http`, verified by `/ls`.
+- Critical build rule documented: `userland/build.sh` resets `root/fw/` to only `bcm_sensorhub_a1.bin` + `mfc_fw.bin`. Re-copy all 7 vendor firmware blobs before `mkapfs.py`/`mkimage.sh` or WiFi/BT break. Active BOOT `xnu-greatlte-picker4.img` has all 7; `xnu-greatlte-flip3.img` is the stable fallback.
+- Windows tooling: added `tools/usb-shot-win.py` (pyserial) because `tools/usb-shot.py` imports Unix-only `termios`. Corrected the record: screenshot PNGs can be viewed directly with the `read` tool.
+- Rejected A/B test: `glprecision=0 glfetch=0` (BOOT-only `xnu-greatlte-gltest.img`) made SpringBoard and the lock screen very glitchy; keep the defaults (`full_precision=1`, `fetch_offered=1`). Do not use these toggles on the phone.
+- App Library gray tile: attempted `eagl.c` `vcm` clear-drop fix (`xnu-greatlte-vcmfix.img`) did not fix it on the user's screen; reverted. A SpringBoard hook on `SBHLibraryCategoryPodBackgroundView` (`xnu-greatlte-catpod.img`) installed but **crashed SpringBoard** (black panel, no SpringBoard in `/ps`); also reverted. Active BOOT remains `xnu-greatlte-picker4.img`; the gray tile is accepted as cosmetic.
+- App Library gray tile root-caused from a live layer dump: `SBHLibraryCategoryPodBackgroundView` is a solid `colour (0.72549 1)` layer carrying a `vibrantColorMatrix` filter (CoreAnimation function 45, `vcm`), drawn flat gray instead of sampling the wallpaper. Wallpaper `CGImage`s, `CABackdropLayer`s and `gaussianBlur radius 29.5` are present and working. Added a reusable COM12 `swipe` + periodic `com.hakios.layers` notifier technique to HANDOVER §R.
+
 ## Sources
 
 What a build is made of, and where each part is fetched from. Nothing of these is kept in the repositories but the

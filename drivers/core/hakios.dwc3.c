@@ -162,6 +162,7 @@ extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
 extern void loader_log_line(const char *line);
 extern uint32_t loader_log_tap_set(void (*tap)(char c), void (*history)(const char *text, uint32_t len));
 extern void loader_return(void);
+extern void loader_exit_wanted(bool reset);
 extern void hakios_var_save_on_return(void);
 extern void hakios_ufs_summary(const char *when, int how);     /* hakios.ufs.c (or the stub): ufs=3's summary */
 extern void hakios_adreno_stop(void);
@@ -1801,6 +1802,7 @@ end_the_run(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 	hakios_adreno_stop();
 	hakios_wifi_stop();
 	hakios_adsp_stop();
+	loader_exit_wanted(true);
 	loader_return();
 }
 
@@ -1823,6 +1825,7 @@ return_check(void)
 	if (ns >= (uint64_t)RETURN_FORCE_SECONDS * NSEC_PER_SEC) {
 		say("usb: the run has not ended %u s after \"return\" (the data volume's save or a driver's stop is waiting): "
 		    "back to the loader without them\n", RETURN_FORCE_SECONDS);
+		loader_exit_wanted(true);
 		loader_return();
 	}
 }
@@ -2207,7 +2210,10 @@ link_watch(void)
 static void
 tick(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 {
-	uint64_t deadline;
+	extern bool hakios_panel_asleep(void);
+	static uint32_t usb_idle_ticks;
+	uint64_t deadline, ev_before = n_events;
+	uint32_t tail_before = ring_tail;
 
 	if (!os_atomic_cmpxchg(&busy, 0, 1, acquire)) {
 		goto again;
@@ -2247,8 +2253,25 @@ tick(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 	if (want_return) {
 		return_check();
 	}
+	{
+		bool active = (n_events != ev_before) || (ring_tail != tail_before) ||
+		    (os_atomic_load(&ring_head, acquire) != ring_tail) || pep[PEP_IN].active || want_return;
+		if (active) {
+			usb_idle_ticks = 0;
+		} else if (usb_idle_ticks < 200) {
+			usb_idle_ticks++;
+		}
+	}
 again:
-	clock_interval_to_deadline(connected ? poll_ms : 20, NSEC_PER_MSEC, &deadline);
+	{
+		uint32_t next_ms;
+		if (connected) {
+			next_ms = (usb_idle_ticks < 100) ? poll_ms : (hakios_panel_asleep() ? 20u : 8u);
+		} else {
+			next_ms = (link_stopped || hakios_panel_asleep()) ? 250u : 20u;
+		}
+		clock_interval_to_deadline(next_ms, NSEC_PER_MSEC, &deadline);
+	}
 	thread_call_enter_delayed(call, deadline);
 }
 

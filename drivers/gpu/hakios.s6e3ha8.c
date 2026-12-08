@@ -632,11 +632,26 @@ static int panel_sleep = 1;     /* (step 94's A/B: off, no lines; on again in st
  */
 bool hakios_panel_asleep(void);
 extern void hakios_scanout_hold(int hold);    /* hakios.exynos_dpu.c (or the stub) */
+extern void hakios_exynos_cpufreq_display(bool asleep);
+extern void hakios_mali_display(bool asleep);
+extern boolean_t mach_timer_coalescing_enabled;
+static uint32_t panel_dsim_lp = 1;
+static uint32_t panel_tcoal_auto = 0;
+static bool dsim_clock_lp;
 
 bool
 hakios_panel_asleep(void)
 {
 	return panel_asleep;
+}
+
+/* True while iOS has blanked the panel's output through kern.hakios.display=0 (DCS 28),
+ * which is a different path from a full panel sleep (panel_asleep). The touch driver needs
+ * to know about this transition too: after a blank the chip can stop generating IRQs. */
+bool
+hakios_panel_blanked(void)
+{
+	return panel_display_state == 0;
 }
 SYSCTL_INT(_kern_hakios, OID_AUTO, panel_sleep, CTLFLAG_RW | CTLFLAG_LOCKED, &panel_sleep, 0, "display-off also sleeps the panel");
 
@@ -1047,12 +1062,23 @@ panel_display(int on)
 	 * stay up. Off is now 28 then sleep-in (10), as Samsung's suspend sends them; on is sleep-out (11), its 120 ms, what
 	 * the panel lost in the sleep (panel_restore: it does NOT keep its mode and TE, as was first assumed), then 29.
 	 */
+	if (on) {
+		if (panel_tcoal_auto) {
+			mach_timer_coalescing_enabled = FALSE;
+		}
+		hakios_mali_display(false);
+		hakios_exynos_cpufreq_display(false);
+	}
 	if (on && panel_asleep) {
 		static const uint8_t sleep_out[] = { 0x11 };
 		/* (the DECON's frames held while the panel is woken and set up: S2 of step 95; let go after 29) */
 		lck_mtx_unlock(panel_lock);
 		hakios_scanout_hold(1);
 		lck_mtx_lock(panel_lock);
+		if (dsim_clock_lp) {
+			(void)dsim_hs_clock(true);
+			dsim_clock_lp = false;
+		}
 		bool full = panel_restore_all || panel_was_reset, was_reset = panel_was_reset, alive = true;
 		bool dsc = true, restored = true, put = true;
 
@@ -1176,6 +1202,7 @@ panel_display(int on)
 			delay(100 * 1000);
 			lck_mtx_lock(panel_lock);
 			bool lp = dsim_hs_clock(false);     /* (Samsung's dsim_reg_stop: HS off before the reset goes low) */
+			dsim_clock_lp = lp;
 
 			panel_was_reset = panel_reset_line(0);
 			lck_mtx_unlock(panel_lock);
@@ -1183,6 +1210,8 @@ panel_display(int on)
 			lck_mtx_lock(panel_lock);
 			say("s6e3ha8: asleep in reset: clock lane to LP %s (DPHY_STATUS %08x), disp_det %d\n", lp ? "ok" : "NOT IN STOP STATE",
 			    rd(DSIM_DPHY_STATUS), panel_disp_det());
+		} else if (panel_dsim_lp) {
+			dsim_clock_lp = dsim_hs_clock(false);
 		}
 	} else {
 		/* 28 or 29 alone (the default: a panel woken from sleep-in came back with black bands top and bottom, 15 Nov) */
@@ -1209,6 +1238,13 @@ panel_display(int on)
 	read_after = !in_reset && panel_read(0x0A, &after, 1) && panel_read(0x0D, &mode_after, 1);
 	bool errors_read_after = !in_reset && panel_read(0x05, &dsi_errors_after, 1);
 	lck_mtx_unlock(panel_lock);
+	if (!on && (panel_asleep || (ok && panel_display_state == 0))) {
+		if (panel_tcoal_auto) {
+			mach_timer_coalescing_enabled = TRUE;
+		}
+		hakios_mali_display(true);
+		hakios_exynos_cpufreq_display(true);
+	}
 	say("s6e3ha8: the panel's DSI errors (DCS 05): before the %s %s%u%s, 30 ms after %s%u%s\n", on ? "wake" : "screen-off",
 	    errors_read_before ? "" : "(NOT READ) ", dsi_errors_before & 0x7f, (dsi_errors_before & 0x80) && errors_read_before ? "+" : "",
 	    errors_read_after ? "" : "(NOT READ) ", dsi_errors_after & 0x7f, (dsi_errors_after & 0x80) && errors_read_after ? "+" : "");
@@ -1366,8 +1402,13 @@ hakios_s6e3ha8_init(void)
 			panel_restore_all = 1;
 		}
 	}
+	uint32_t fb_tcoal = 0;
 	(void)PE_parse_boot_argn("panel_reset", &panel_reset_mode, sizeof(panel_reset_mode));
 	(void)PE_parse_boot_argn("panel_restore", &panel_restore_all, sizeof(panel_restore_all));
+	(void)PE_parse_boot_argn("panel_dsim_lp", &panel_dsim_lp, sizeof(panel_dsim_lp));
+	if (PE_parse_boot_argn("fb_tcoal", &fb_tcoal, sizeof(fb_tcoal)) && fb_tcoal != 0) {
+		panel_tcoal_auto = 0;
+	}
 	panel_lock = lck_mtx_alloc_init(lck_grp_alloc_init("s6e3ha8", LCK_GRP_ATTR_NULL), LCK_ATTR_NULL);
 	dsim = ml_io_map(DSIM_PA, 0x1000);
 	if (dsim == 0) {

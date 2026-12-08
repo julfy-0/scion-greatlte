@@ -53,11 +53,15 @@ enum {
 	kFBMethodGetID                  = 7,
 	kFBMethodGetDisplaySize         = 8,
 	kFBMethodRequestPowerChange     = 12,
+	kFBMethodSetGammaTable          = 17,
 	kFBMethodSwapSignal             = 20,
 	kFBMethodGetDigitalOutState     = 25,
+	kFBMethodGetGammaTable          = 27,
 	kFBMethodGetDotPitch            = 28,
 	kFBMethodGetDisplayArea         = 29,
 	kFBMethodSwapCancel             = 52,
+	kFBMethodGetMatrix              = 54,
+	kFBMethodSetMatrix              = 55,
 	kFBMethodGetColorRemapMode      = 57,
 	kFBMethodNotifications          = 72,
 	kFBMethodChangeFrameInfo        = 73,
@@ -212,7 +216,7 @@ static TUNABLE(uint32_t, gOnTheBeat, "fb_beat", 1);
  * drawRows()). Three by default: a frame is in the panel's memory 3 ms after its turn instead of 9
  * to 10 (the phone, 15 October; fb_threads=1 is how it was).
  */
-static TUNABLE(uint32_t, gThreads, "fb_threads", 3);
+static TUNABLE(uint32_t, gThreads, "fb_threads", 4);
 /*
  * Boot-arg fb_tcoal=1: the kernel's timer coalescing left on. By default this driver turns it off when it starts
  * (mach_timer_coalescing_enabled, the switch of sysctl kern.timer_coalescing_enabled). CoreAnimation draws a frame when a
@@ -350,6 +354,56 @@ SYSCTL_UINT(_kern_hakios, OID_AUTO, fb_swapwait, CTLFLAG_RW | CTLFLAG_LOCKED | C
     "SwapWait waits until the swap is on the panel (1)");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, fb_rt, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gRenderRT, 0,
     "the render thread made real-time at its next swap (1)");
+
+static int64_t  gColorMatrix[9] = {
+	(1LL << 32), 0, 0,
+	0, (1LL << 32), 0,
+	0, 0, (1LL << 32),
+};
+static int32_t  gDisplayCM[9] = { 65536, 0, 0, 0, 65536, 0, 0, 0, 65536 };
+static uint32_t gDisplayCMGen = 0;
+static char     gDisplayCMStr[128] = "65536,0,0,0,65536,0,0,0,65536";
+static uint8_t  gGammaTable[4096];
+static uint32_t gGammaTableLen = 0;
+
+SYSCTL_STRING(_kern_hakios, OID_AUTO, display_cm, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+    gDisplayCMStr, sizeof(gDisplayCMStr), "3x3 display color matrix in Q16 (65536 = 1.0)");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, display_cm_gen, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+    &gDisplayCMGen, 0, "number of accepted SetMatrix updates");
+
+static int gNightShiftPct = 0;
+static int
+nightShiftSysctl(__unused struct sysctl_oid * oidp, __unused void * arg1, __unused int arg2, struct sysctl_req * req)
+{
+	int value = gNightShiftPct, error = SYSCTL_OUT(req, &value, sizeof(value));
+
+	if (error != 0 || req->newptr == 0) {
+		return error;
+	}
+	if ((error = SYSCTL_IN(req, &value, sizeof(value))) != 0) {
+		return error;
+	}
+	if (value < 0) {
+		value = 0;
+	} else if (value > 100) {
+		value = 100;
+	}
+	gNightShiftPct = value;
+	int32_t r = 65536;
+	int32_t g = 65536 - value * 118;
+	int32_t b = 65536 - value * 288;
+	gDisplayCM[0] = r; gDisplayCM[1] = 0; gDisplayCM[2] = 0;
+	gDisplayCM[3] = 0; gDisplayCM[4] = g; gDisplayCM[5] = 0;
+	gDisplayCM[6] = 0; gDisplayCM[7] = 0; gDisplayCM[8] = b;
+	gColorMatrix[0] = (int64_t) r << 16; gColorMatrix[1] = 0; gColorMatrix[2] = 0;
+	gColorMatrix[3] = 0; gColorMatrix[4] = (int64_t) g << 16; gColorMatrix[5] = 0;
+	gColorMatrix[6] = 0; gColorMatrix[7] = 0; gColorMatrix[8] = (int64_t) b << 16;
+	snprintf(gDisplayCMStr, sizeof(gDisplayCMStr), "%d,0,0,0,%d,0,0,0,%d", r, g, b);
+	gDisplayCMGen++;
+	return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, night_shift, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_KERN,
+    NULL, 0, nightShiftSysctl, "I", "Night Shift warmth percentage (0..100)");
 /* kern.hakios.ksample: a thread's stacks while it runs, for what holds frames up (osfmk/arm64/user_exception_trace.c) */
 extern "C" int hakios_ksample_get(void);
 extern "C" bool hakios_ksample_set(int value);
@@ -562,6 +616,7 @@ public:
 	bool            fZcSaid;
 	bool            fZcFrame;               /* show(): this frame is scanned out as it is: drawLayer() draws nothing */
 	uint32_t        fFpsZc, fFpsZcCopied, fFpsZcBusy;       /* fps_log: frames shown in place, copied, drawn into the one shown */
+	uint32_t        fFpsMultiLayer, fMultiLayerLogged;      /* multi-layer swaps seen and logged */
 	uint32_t        fFpsZcAgain;                            /* ... of those drawn into the one shown, how many not copied (fb_zc_hold 2) */
 	uint32_t        fFpsZcSurfaces[4], fFpsZcSurfaceCount;  /* ... the different surfaces this second's frames came from (up to 4) */
 	/* fps_log: the render thread (the one that hands the swaps over): its processor time from one swap to the next, the
@@ -782,6 +837,7 @@ IOMobileFramebuffer::start(IOService * provider)
 	if (!IOService::start(provider)) {
 		return false;
 	}
+	setProperty("IOMFBBrightnessLevel", 1ULL << 16, 32);
 	if (vinfo.v_baseaddr == 0 || vinfo.v_width == 0 || vinfo.v_height == 0 || vinfo.v_depth != 32) {
 		IOLog("MiniIOMobileFramebuffer: no usable boot framebuffer (%ux%u, depth %u)\n", vinfo.v_width, vinfo.v_height,
 		    vinfo.v_depth);
@@ -1050,9 +1106,11 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 	int32_t sx = job->sx, sy = job->sy, sw = job->sw, sh = job->sh;
 	int32_t px0 = job->px0, py0 = job->py0, px1 = job->px1, py1 = job->py1, cx0 = job->cx0, cx1 = job->cx1;
 	bool filter = job->filter;
+	int32_t prev_src_y = -1;
+	bool use_buf = !filter && !fDiff && blendRow != NULL && cx1 > cx0;
 
 	for (int32_t y = y0; y < y1; y++) {
-		const uint32_t * from;
+		const uint32_t * from = NULL;
 		uint32_t * to;
 
 		if (y < 0 || (uint32_t) y >= fPanelHeight) {
@@ -1085,7 +1143,34 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 				from = blendRow;
 			}
 		} else {
-			from = (const uint32_t *) (pixels + (size_t) (sy + (int64_t) (y - py0) * sh / (py1 - py0)) * stride);
+			int32_t src_y = sy + (int32_t) ((int64_t) (y - py0) * sh / (py1 - py0));
+
+			if (use_buf) {
+				if (src_y != prev_src_y) {
+					const uint32_t * __restrict column = fColumn + cx0;
+					uint32_t * __restrict dst = blendRow;
+					uint32_t n = (uint32_t) (cx1 - cx0);
+					uint32_t i = 0;
+
+					prev_src_y = src_y;
+					from = (const uint32_t *) (pixels + (size_t) src_y * stride);
+					for (; i + 3 < n; i += 4) {
+						if (i + 16 < n) {
+							__builtin_prefetch(&from[column[i + 16]], 0, 0);
+						}
+						dst[i] = from[column[i]];
+						dst[i + 1] = from[column[i + 1]];
+						dst[i + 2] = from[column[i + 2]];
+						dst[i + 3] = from[column[i + 3]];
+					}
+					for (; i < n; i++) {
+						dst[i] = from[column[i]];
+					}
+				}
+				memcpy(to + cx0, blendRow, (size_t) (cx1 - cx0) * sizeof(uint32_t));
+				continue;
+			}
+			from = (const uint32_t *) (pixels + (size_t) src_y * stride);
 		}
 		if (fDiff) {
 			for (int32_t x = cx0; x < cx1; x++) {
@@ -1215,8 +1300,9 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	if (px1 <= 0 || px0 >= (int32_t) fPanelWidth || py1 <= 0 || py0 >= (int32_t) fPanelHeight) {
 		return;
 	}
-	/* (blending, a row of the picture mixed from two: room for it, for every one who draws rows) */
-	if (filter && fBlendRowSize < (uint32_t) sw) {
+	/* (per-thread row buffer: used for bilinear blend and for cached nearest-neighbor gather before WC memcpy) */
+	uint32_t needRow = (uint32_t) sw > fPanelWidth ? (uint32_t) sw : fPanelWidth;
+	if (fBlendRowSize < needRow) {
 		if (fBlendRow != NULL) {
 			IODelete(fBlendRow, uint32_t, fBlendRowSize);
 		}
@@ -1225,7 +1311,7 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 				IODelete(fHelperBlend[i], uint32_t, fBlendRowSize);
 			}
 		}
-		fBlendRowSize = (uint32_t) sw;
+		fBlendRowSize = needRow;
 		fBlendRow = IONew(uint32_t, fBlendRowSize);
 		bool allocated = fBlendRow != NULL;
 
@@ -1600,7 +1686,7 @@ IOMobileFramebuffer::presenter(void)
 		inUse = fSwapInUse[fSwapFirst];
 		IOLockUnlock(fSwapLock);
 		show(swap, surfaces);
-		unsettled = gFilter == 2 && fScanMode != 2 && fScanMode != -2;     /* (the DPU's scaler filters) */
+		unsettled = !hakios_panel_asleep() && gFilter == 2 && fScanMode != 2 && fScanMode != -2;     /* (the DPU's scaler filters) */
 		if (!unsettled) {
 			for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 				if (surfaces[layer] != NULL) {
@@ -1985,8 +2071,20 @@ IOMobileFramebuffer::zcShow(const uint8_t * swap, MiniIOSurface ** surfaces)
 		}
 	}
 	for (unsigned layer = 1; layer < SWAP_LAYERS; layer++) {
-		if (swapWord(swap, SWAP_SURFACE(layer)) != 0) {
+		uint32_t lsid = swapWord(swap, SWAP_SURFACE(layer));
+		if (lsid != 0) {
 			fFpsZcCopied++;
+			fFpsMultiLayer++;
+			if (fMultiLayerLogged < 5) {
+				fMultiLayerLogged++;
+				MiniIOSurface * ls = surfaces[layer];
+				int32_t ldst[4];
+				memcpy(ldst, swap + SWAP_DEST(layer), sizeof(ldst));
+				IOLog("MiniIOMobileFramebuffer: multi-layer swap: layer %u sid %u (%ux%u fmt %#x phys %#llx) dst (%d,%d %dx%d)\n",
+				    layer, lsid, ls ? ls->info.width : 0, ls ? ls->info.height : 0,
+				    ls ? ls->info.pixelFormat : 0, ls ? (unsigned long long) ls->scanPhys : 0ULL,
+				    ldst[0], ldst[1], ldst[2], ldst[3]);
+			}
 			return false;
 		}
 	}
@@ -2290,17 +2388,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	bool inPlace;                           /* (fb_zc: the surface scanned out as it is: drawLayer() draws nothing) */
 	bool report;
 
-	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
-		if (surfaces[layer] != NULL && !MiniIOSurfaceDrawn(surfaces[layer], SWAP_GPU_MS)) {
-			IOLog("MiniIOMobileFramebuffer: swap %u: the GPU is not done with surface %u after %u ms; shown as it is\n",
-			    swapWord(swap, SWAP_ID), swapWord(swap, SWAP_SURFACE(layer)), SWAP_GPU_MS);
-			undrawn++;
-		}
-	}
-	fStatWaiting += mach_absolute_time() - began;
 	/*
-	 * How much is drawn while the panel sleeps (the screen off): counted only, nothing changed -- whether iOS keeps sending
-	 * frames then (battery, heat), said once at the wake. (A skip here panicked in step 90: measured first.)
+	 * While the panel sleeps (screen off), skip GPU wait, CPU scaling/copy, and scanout entirely;
+	 * pop the swap cleanly so SwapEnd/SwapWait do not stall, and report how many frames were skipped at wake.
 	 */
 	{
 		static bool asleep_seen;
@@ -2314,15 +2404,34 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 				asleep_since = mach_absolute_time();
 			}
 			asleep_frames++;
+			IOLockLock(fSwapLock);
+			fSwapFirst = (fSwapFirst + 1) % SWAP_QUEUE;
+			fSwapsWaiting--;
+			IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
+			IOLockUnlock(fSwapLock);
+			IOLockLock(fLock);
+			fSwapsShown++;
+			markShown(swapWord(swap, SWAP_ID));
+			IOLockUnlock(fLock);
+			return;
 		} else if (asleep_seen) {
 			uint64_t ns;
 
 			asleep_seen = false;
 			absolutetime_to_nanoseconds(mach_absolute_time() - asleep_since, &ns);
-			IOLog("MiniIOMobileFramebuffer: %u frames drawn while the panel slept, over %llu ms before this one\n",
+			IOLog("MiniIOMobileFramebuffer: %u frames skipped while the panel slept, over %llu ms before this one\n",
 			    asleep_frames, ns / NSEC_PER_MSEC);
 		}
 	}
+
+	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+		if (surfaces[layer] != NULL && !MiniIOSurfaceDrawn(surfaces[layer], SWAP_GPU_MS)) {
+			IOLog("MiniIOMobileFramebuffer: swap %u: the GPU is not done with surface %u after %u ms; shown as it is\n",
+			    swapWord(swap, SWAP_ID), swapWord(swap, SWAP_SURFACE(layer)), SWAP_GPU_MS);
+			undrawn++;
+		}
+	}
+	fStatWaiting += mach_absolute_time() - began;
 	began = ready = mach_absolute_time();
 	if (gOnTheBeat) {
 		uint64_t period, aim, next;
@@ -2682,6 +2791,12 @@ IOMobileFramebufferUserClient::vsync(void)
 	now = fVSyncTime;
 	if (fClosed || fCallbacks[kFBNotifyVSync] == 0 || fPorts[kFBNotifyVSync] == NULL) {
 		fVSyncRunning = false;
+	} else if (hakios_panel_asleep()) {
+		uint64_t period, now_time = mach_absolute_time();
+
+		nanoseconds_to_absolutetime(1000 * NSEC_PER_MSEC, &period);
+		fVSyncTime = now_time + period;
+		thread_call_enter_delayed(fVSyncCall, fVSyncTime);
 	} else {
 		fVSyncCount++;
 		setAsyncReference64(ref, fPorts[kFBNotifyVSync], fCallbacks[kFBNotifyVSync], fRefcons[kFBNotifyVSync], fTask);
@@ -2841,6 +2956,77 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		}
 		out[0] = mach_absolute_time();
 		args->scalarOutputCount = 1;
+		return kIOReturnSuccess;
+
+	case kFBMethodSetMatrix: {
+		if (args->structureInput == NULL || args->structureInputSize < 9 * sizeof(int64_t)) {
+			return kIOReturnBadArgument;
+		}
+		const int64_t * m = (const int64_t *) args->structureInput;
+		uint64_t loc = args->scalarInputCount > 0 ? in[0] : 0;
+		bool all_low = true;
+		for (int r = 0; r < 3; r++) {
+			int64_t row_sum = 0;
+			for (int c = 0; c < 3; c++) {
+				int64_t v = m[r * 3 + c];
+				int64_t av = v < 0 ? -v : v;
+				if (av > (2LL << 32)) {
+					return kIOReturnBadArgument;
+				}
+				row_sum += v;
+			}
+			if (row_sum >= (1LL << 29)) {
+				all_low = false;
+			}
+		}
+		if (all_low) {
+			return kIOReturnBadArgument;
+		}
+		bool changed = false;
+		for (int i = 0; i < 9; i++) {
+			if (gColorMatrix[i] != m[i]) {
+				changed = true;
+			}
+			gColorMatrix[i] = m[i];
+			gDisplayCM[i] = (int32_t) (m[i] >> 16);
+		}
+		if (changed) {
+			gDisplayCMGen++;
+			snprintf(gDisplayCMStr, sizeof(gDisplayCMStr), "%d,%d,%d,%d,%d,%d,%d,%d,%d",
+			    gDisplayCM[0], gDisplayCM[1], gDisplayCM[2],
+			    gDisplayCM[3], gDisplayCM[4], gDisplayCM[5],
+			    gDisplayCM[6], gDisplayCM[7], gDisplayCM[8]);
+			IOLog("MiniIOMobileFramebuffer: SetMatrix loc=%llu diag=[%d,%d,%d] gen=%u\n",
+			    loc, gDisplayCM[0], gDisplayCM[4], gDisplayCM[8], gDisplayCMGen);
+		}
+		return kIOReturnSuccess;
+	}
+
+	case kFBMethodGetMatrix:
+		if (args->structureOutput == NULL || args->structureOutputSize < 9 * sizeof(int64_t)) {
+			return kIOReturnBadArgument;
+		}
+		memcpy(args->structureOutput, gColorMatrix, 9 * sizeof(int64_t));
+		return kIOReturnSuccess;
+
+	case kFBMethodSetGammaTable:
+		if (args->structureInput != NULL && args->structureInputSize > 0) {
+			uint32_t copy_len = args->structureInputSize < sizeof(gGammaTable)
+			    ? args->structureInputSize : sizeof(gGammaTable);
+			memcpy(gGammaTable, args->structureInput, copy_len);
+			gGammaTableLen = copy_len;
+		}
+		return kIOReturnSuccess;
+
+	case kFBMethodGetGammaTable:
+		if (args->structureOutput != NULL && args->structureOutputSize > 0) {
+			uint32_t out_len = args->structureOutputSize;
+			bzero(args->structureOutput, out_len);
+			if (gGammaTableLen > 0) {
+				uint32_t copy_len = gGammaTableLen < out_len ? gGammaTableLen : out_len;
+				memcpy(args->structureOutput, gGammaTable, copy_len);
+			}
+		}
 		return kIOReturnSuccess;
 
 	default:

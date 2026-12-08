@@ -22,7 +22,7 @@ iOS 16.5 (`20F66`, Darwin 22.5 / `xnu-8796.121.2`) running on the **Samsung Gala
 | Audio (`ABOX` + `MAX98506` + `CS47L93` + mic + 3.5 mm + AirPlay) | **works** | `hakios.exynos_abox.c`, `hakios.max98506.c`, `hakios.cs47l93.c` |
 | Battery & Fast Charging (`MAX77865` FG + 7.5–10 W charger) | **works** | `hakios.max77705.c` (`max77705=1 max77705_chg=1`) |
 | Haptic (`MAX77865` + `PWM1`), Torch (`S2MPB02`), Thermal (`TMU`), Sensors (`BCM4774`), USB (`DWC3`) | **works** | `hakios.exynos_tmu.c`, `hakios.ssp.c`, `hakios.usb_gadget.c` |
-| Camera (`cam_s9=6/7` + `Camera.app` preview pipeline) | **partial** | Gated off in default boot-args while live preview pacing is refined |
+| Camera (front 8 MP `S5K3H1` + rear tele `S5K3M3`, on-demand) | **works** | `hakios.exynos_camera.c`, `camera_isp.c`, `cam_s9=7 cam_s9_ondemand=1 cam_s9_flip=1`; rear wide `S5K2L2`/73C3 in bring-up |
 | Video (`Exynos 8895 MFC v11`, 6/6 H.264 test frames) | **works** | Gated off in default boot-args (`mfc=5`) while debugging Safari YouTube jitter |
 | Cellular (Shannon 355 CP) | **missing** | Not started |
 
@@ -89,23 +89,29 @@ current) to 2000 mA behind CHGPROT, clears the watchdog, and limits the charge t
 
 ## Building it
 
-As upstream (scion-installer), with this fork's `note9` branch as the kernel and the Note9's boot-args:
+This is not an installer tree: the Note8 boots `greatloader` (a Samsung BOOT image made by
+`devices/greatlte/mkimage.sh`) straight from S-Boot, so there is no `scion-installer` step and no UEFI. The kernel,
+userland and boot image are built here; the iOS system image comes from your own
+`iPhone10,3,iPhone10,6_16.5_20F66_Restore.ipsw`.
 
 ```sh
-./build-installer.sh --ipsw <your iPhone10,3/10,6 16.5 IPSW> --device all --kernel-ref <commit of this branch> \
-  -- -N -t 0 -a "crownlte=exynos_keys=1 s6sy761=1 mali=9 fb_zc=1 fb_dpp=1 cpus=8 m3_prep=3 isa_floor=1 pan=0 \
-max77705=1 max77705_haptic=1 wifi=1 wifi_pcie=6 brcmfmac=8 brcmfmac_poll=1 brcmfmac_tcm_idx=1 mali_gov=1 cpufreq_gov=1 \
-tmu_stop=90 ufs=3 panel=1 panel_gamma=0 backlight=2 abox=8 max98512=3 bt=7 cam=5 cam_s9=7 mfc=5 cs47l93=6 abox_mic=1 \
-shub=6 ufs_write=1 var_hfs=ufs_USERDATA_data"
+make unpack IPSW=/path/to/iPhone10,3,iPhone10,6_16.5_20F66_Restore.ipsw   # once
+make images
+make greatlte_defconfig && make kernel
+./devices/greatlte/mkimage.sh -q -b /path/to/stock_note8_boot.img \
+  -o xnu-greatlte-ios.img -k hakios-kernel -r userland/root.apfs
 ```
 
-with the environment `SYSTEM_FULL=1 FRAGMENTS="panel9 mfc9 sense9"`. `var_hfs` keeps `/private/var` on USERDATA, which must
-have been formatted as HFS+ once (this **erases Android's data**; see scion-installer's `--format-userdata`). Back up Boot,
-System and EFS in TWRP first. The loader's boot-argument line has a length limit past which it is cut silently, so check the
-log's "Boot args" line after changing it.
+The `.config` carries the command line the port was verified with (display, touch, camera, Wi-Fi, ...); `make
+config` shows it and `tools/hakios-config.py args` prints it. `var_hfs` keeps `/private/var` on USERDATA, which must
+have been formatted as HFS+ once (this **erases Android's data**). Back up Boot, System and EFS in TWRP first. The
+kernel's boot-argument line holds 607 characters, past which the tail is cut silently: check the log's "Boot args"
+line after changing it. [`devices/greatlte/README.md`](devices/greatlte/README.md) has the build detail, the
+firmware the image packs, and the flashing steps.
 
-Testing: pull `/proc/last_kmsg` in TWRP after each run. End a run with five fingers held on the screen for 1.5 s, or with
-Bixby + volume-down for 3 s. A forced restart loses the log.
+Testing: end a run with Bixby + volume-down held for 3 s (warm reset into TWRP, log kept in `pmsg-ramoops-0`), or
+with five fingers on the screen for 1.5 s. Pull the log in TWRP with `docs/note8/pull-note8-log.ps1`. A forced
+restart loses it.
 
 ---
 

@@ -21,8 +21,8 @@
 #   make qemu-u-boot     make qemu-open's payload booted the phone's way: U-Boot, the hakios command, bootefi
 #
 # Configuration, the way Linux's make does it (configs/, tools/hakios-config.py; docs/configs.md):
-#   make redwood_defconfig   .config from configs/defconfig + redwood_defconfig (devices/redwood/configs/), which is
-#                            common_defconfig + sc7280.config (devices/redwood/soc/) + redwood.config
+#   make greatlte_defconfig  .config from configs/defconfig + greatlte_defconfig (devices/greatlte/configs/), which is
+#                            common_defconfig + exynos8895.config (socs/exynos8895/) + greatlte.config
 #                            (any NAME_defconfig; make common_defconfig is the common kernel alone; docs/configs.md)
 #   make devices             the device and SoC repositories (tools/hakios-device.py list; docs/porting/repositories.md)
 #   make virt.config         lay a fragment (configs/virt.config) over the .config there is
@@ -31,12 +31,12 @@
 #   make phone               with a .config, its arguments are the kernel's; without, the phone line below
 #   FRAGMENTS="open trace"   fragments for a NAME_defconfig: make redwood_defconfig FRAGMENTS=open
 #
-#   DEVICE=redwood   the device directory under devices/ (default redwood)
+#   DEVICE=greatlte  the device directory under devices/ (default greatlte)
 #   ARGS="..."           kernel arguments for make phone (default: the .config's, else everything the phone has)
 #   SECS=600             the session's length for make phone / make qemu
 #   JOBS=8               parallel jobs for the kernel build
 
-DEVICE ?= redwood
+DEVICE ?= greatlte
 JOBS ?= 8
 SECS ?= 600
 # qemu-open runs the open configuration: configs/defconfig (nothing of a phone's own, one core)
@@ -80,7 +80,8 @@ loader:
 	xnuloader/build.sh
 
 firmware:
-	devices/$(DEVICE)/pull-firmware.sh
+	@if [ -x devices/$(DEVICE)/pull-firmware.sh ]; then devices/$(DEVICE)/pull-firmware.sh; \
+	else echo "no devices/$(DEVICE)/pull-firmware.sh: see devices/$(DEVICE)/firmware/README.md"; exit 1; fi
 
 qemu:
 	mkdir -p logs

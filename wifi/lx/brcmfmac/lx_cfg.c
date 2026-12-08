@@ -742,6 +742,10 @@ station_join(const struct hakios_sta_join *what)
 	c.joined = true;
 	lx_os_unlock();
 	station_set_multicast();
+	if (c.ops->set_power_mgmt != NULL) {
+		int pm_err = c.ops->set_power_mgmt(c.wiphy, c.ndev, true, 200);
+		lx_tell("lx: brcmfmac: power save PM_FAST (200 ms) -> %d\n", pm_err);
+	}
 	lx_os_net_link(1);
 	lx_tell("lx: THE NETWORK IS JOINED, %llu ms after brcmfmac's connect: frames pass\n", (lx_os_nanoseconds() - began) /
 	    1000000ull);

@@ -164,6 +164,7 @@ void hakios_scanout_uncarve(uint64_t phys);
 int hakios_mfc_carve(uint64_t bytes, uint64_t * phys);
 void hakios_mfc_uncarve(uint64_t phys);
 int hakios_surface_mfc_frame(uint32_t sid, uint64_t * y, uint64_t * uv, uint32_t * y_stride, uint32_t * uv_stride, uint32_t * y_bytes, uint32_t * uv_bytes);
+void hakios_surface_bump_seed(uint32_t sid);
 }
 static uint32_t gScanoutWidth, gScanoutHeight;
 static uint32_t gScanoutMade, gScanoutRefused;
@@ -209,6 +210,19 @@ hakios_surface_mfc_frame(uint32_t sid, uint64_t * y, uint64_t * uv, uint32_t * y
 		MiniIOSurfaceDrop(s);
 	}
 	return result;
+}
+
+void
+hakios_surface_bump_seed(uint32_t sid)
+{
+	MiniIOSurface * s = MiniIOSurfaceCopy(sid);
+
+	if (s != NULL) {
+		IOLockLock(gSurfaceLock);
+		s->shared()->seed++;
+		IOLockUnlock(gSurfaceLock);
+		MiniIOSurfaceDrop(s);
+	}
 }
 
 void

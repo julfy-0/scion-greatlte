@@ -177,7 +177,22 @@ extern vm_offset_t pe_arm_get_soc_base_phys(void);
 extern uint64_t kvtophys(vm_offset_t va);                               /* pmap_paddr_t */
 extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);       /* osfmk/arm64/caches_asm.s */
 extern kern_return_t thread_terminate(thread_t thread);
+extern int thread_block(void *continuation);
+extern wait_result_t assert_wait_deadline(event_t event, wait_interrupt_t interruptible, uint64_t deadline);
+extern kern_return_t thread_wakeup_prim(event_t event, boolean_t one_thread, wait_result_t result);
+extern bool hakios_panel_asleep(void);
+extern void hakios_mali_audio_wake(void);
+bool hakios_abox_active(void);
 extern void loader_log_line(const char *line);
+
+static int abox_sink_event;
+static volatile bool abox_active_flag;
+
+bool
+hakios_abox_active(void)
+{
+	return __atomic_load_n(&abox_active_flag, __ATOMIC_ACQUIRE);
+}
 
 static int say(const char *format, ...) __printflike(1, 2);
 
@@ -1116,6 +1131,12 @@ abox_sink(const int16_t *frames, uint32_t count)
 		if (peak > sink_peak) {
 			sink_peak = peak;
 		}
+		if (!__atomic_exchange_n(&abox_active_flag, true, __ATOMIC_ACQ_REL)) {
+			hakios_mali_audio_wake();
+		}
+	}
+	if (taken > 0) {
+		(void)thread_wakeup_prim((event_t)&abox_sink_event, FALSE, THREAD_AWAKENED);
 	}
 	return taken;
 }
@@ -1228,6 +1249,8 @@ static uint32_t clock_writes[3];        /* PLL_CON0, DIV AUDIF, DIV UAIF1 as lef
 static void follow_input(void);
 static void follow_headphones(void);
 static volatile bool hp_on;                     /* iOS's sound goes to UAIF0 (the codec, the headphones), not to UAIF1 */
+static volatile uint32_t hp_want;
+static bool live;                               /* WDMA1 runs for iOS */
 static uint32_t mic_for_ios;                    /* abox_mic: /dev/hakios-mic, fed through WDMA1 while iOS listens */
 static uint32_t boot_tone;                      /* abox_tone: with abox=8, step 7's tone at boot too */
 
@@ -1313,8 +1336,8 @@ stream_run(uint64_t tone_until_us, uint64_t until_us)
 {
 	uint64_t start = now_us(), last_report = start, last_volume = 0, clock_from = 0;
 	uint64_t read_bytes = 0, read_at_report = 0, refilled = 0, outside = 0;
-	uint32_t next_fill = 0, last_pos = 0, reports = 0;
-	bool moved = false, by_clock = false, muted = false, said_outside = false;
+	uint32_t next_fill = 0, last_pos = 0, reports = 0, silent_periods = 0;
+	bool moved = false, by_clock = false, muted = false, said_outside = false, was_ring_quiet = false;
 
 	for (;;) {
 		uint64_t now = now_us();
@@ -1361,10 +1384,33 @@ stream_run(uint64_t tone_until_us, uint64_t until_us)
 		}
 		hw = by_clock ? (uint32_t)(((now - clock_from) * BYTES_PER_SECOND / 1000000) % RING_BYTES) :
 		    pos < RING_BYTES ? pos : next_fill * PERIOD_BYTES;
-		while (next_fill != hw / PERIOD_BYTES) {
-			fill_period(next_fill, step < 8 ? (now < tone_until_us ? TONE : SILENT) : SINK);
-			next_fill = (next_fill + 1) % PERIODS;
-			refilled++;
+		uint64_t sounded_now = last_sound_us;
+		if (amp_running != NULL || hp_on || sink_head != sink_tail) {
+			__atomic_store_n(&abox_active_flag, true, __ATOMIC_RELEASE);
+		} else if (sounded_now == 0 || (now > sounded_now && now - sounded_now > QUIET_STOP_US)) {
+			__atomic_store_n(&abox_active_flag, false, __ATOMIC_RELEASE);
+		}
+		bool ring_quiet = (steps >= 8 && amp_running == NULL && !hp_on && !live &&
+		    sink_head == sink_tail && (sounded_now == 0 || (now > sounded_now && now - sounded_now > QUIET_STOP_US)));
+		if (ring_quiet && silent_periods >= PERIODS) {
+			was_ring_quiet = true;
+			next_fill = hw / PERIOD_BYTES;
+		} else {
+			if (was_ring_quiet) {
+				was_ring_quiet = false;
+				next_fill = hw / PERIOD_BYTES;
+			}
+			while (next_fill != hw / PERIOD_BYTES) {
+				bool had_audio = (step < 8) || (sink_head != sink_tail) || amp_running != NULL || hp_on;
+				fill_period(next_fill, step < 8 ? (now < tone_until_us ? TONE : SILENT) : SINK);
+				next_fill = (next_fill + 1) % PERIODS;
+				refilled++;
+				if (had_audio) {
+					silent_periods = 0;
+				} else if (silent_periods < PERIODS) {
+					silent_periods++;
+				}
+			}
 		}
 
 		/* step 8: the amplifiers while iOS plays, and not while it is muted or the headphones have the sound */
@@ -1433,7 +1479,20 @@ stream_run(uint64_t tone_until_us, uint64_t until_us)
 			read_at_report = read_bytes;
 			reports++;
 		}
-		delay_for_interval(POLL_MS, NSEC_PER_MSEC);
+		if (ring_quiet && silent_periods >= PERIODS && hp_want == hp_on &&
+		    (!mic_for_ios || !hakios_audio_input_wanted())) {
+			uint32_t wait_ms = hakios_panel_asleep() ? 200u : 50u;
+			uint64_t wait_span;
+
+			nanoseconds_to_absolutetime((uint64_t)wait_ms * NSEC_PER_MSEC, &wait_span);
+			(void)assert_wait_deadline((event_t)&abox_sink_event, THREAD_UNINT, mach_absolute_time() + wait_span);
+			if (sink_head != sink_tail || hp_want != hp_on) {
+				(void)thread_wakeup_prim((event_t)&abox_sink_event, FALSE, THREAD_AWAKENED);
+			}
+			(void)thread_block(NULL);
+		} else {
+			delay_for_interval(POLL_MS, NSEC_PER_MSEC);
+		}
 	}
 }
 
@@ -1823,7 +1882,7 @@ rec_thread(__unused void *arg, __unused wait_result_t result)
  * said (its length, RMS, peak, how many samples were exactly 0). A start that fails (WDMA1 never moves) is not tried
  * again until Darwin closes and opens the device. The codec's side (cs47l93=6: the microphone and AIF1) is made at boot.
  */
-static bool live, live_refused;                 /* WDMA1 runs for iOS; it did not start: not again until iOS closes */
+static bool live_refused;                       /* it did not start: not again until iOS closes */
 static uint32_t live_last;                      /* how far into the ring WDMA1's samples have been taken */
 static uint64_t live_frames, live_squares, live_began_us, live_said_us;
 static uint32_t live_peak, live_zeroes, live_count;
@@ -1954,7 +2013,6 @@ follow_input(void)
  * INFERRED: that one SIF may feed two UAIFs at once (the route is a field per UAIF; Samsung's DAPM routes
  * "UAIF0 SPK" and "UAIF1 SPK" each with its own mux) -- the owner's test (docs: starlte, the headphones) says.
  */
-static volatile uint32_t hp_want;
 static uint32_t hp_route_was;
 
 bool
@@ -1964,6 +2022,7 @@ hakios_abox_headphones(bool on)
 		return false;           /* no stream for iOS: nothing to route */
 	}
 	hp_want = on;
+	(void)thread_wakeup_prim((event_t)&abox_sink_event, FALSE, THREAD_AWAKENED);
 	for (int i = 0; i < 100 && hp_on != on; i++) {
 		delay_for_interval(2, NSEC_PER_MSEC);
 	}

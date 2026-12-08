@@ -127,5 +127,22 @@ __pycache__/
 !/devices/qemu/
 !/devices/greatlte/
 
+# ... but not the phone's own firmware, nor reference data taken from an IPSW: those stay on the disk of
+# whoever obtained them (LEGAL.md; devices/greatlte/firmware/README.md says where each comes from).
+/devices/greatlte/firmware/**/*.bin
+/devices/greatlte/research/
+!/devices/greatlte/research/README.md
+
 # Android platform-tools for xl on a Mac (tools/macos-bin/README.md): not part of the repository
 /tools/macos-bin/platform-tools
+
+# iOSOnAnd tracker skill and secret/scratch exclusions
+!/.claude/
+/.claude/*
+!/.claude/skills/
+/.claude/skills/*
+!/.claude/skills/iosonand-tracker/
+.env
+.env.*
+cli.mjs
+TRACKER_QUEUE.md

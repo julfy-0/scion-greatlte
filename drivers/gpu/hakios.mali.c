@@ -180,6 +180,8 @@ extern struct mali_made { uint64_t address, size; uint32_t asked, flags; } gMali
 
 /* (every line of the steps to the loader's log as well, as the other drivers do: see hakios.buttons.c) */
 extern void loader_log_line(const char *line);
+extern wait_result_t assert_wait_deadline(event_t event, wait_interrupt_t interruptible, uint64_t deadline);
+extern kern_return_t thread_wakeup_prim(event_t event, boolean_t one_thread, wait_result_t result);
 
 static int say(const char *format, ...) __printflike(1, 2);
 
@@ -514,6 +516,9 @@ pause_us(uint32_t us)
 #define SHADER_PWRON        0x180
 #define TILER_PWRON         0x190
 #define L2_PWRON            0x1a0
+#define SHADER_PWROFF       0x1c0
+#define TILER_PWROFF        0x1d0
+#define L2_PWROFF           0x1e0
 #define COHERENCY_FEATURES  0x300
 #define COHERENCY_ENABLE    0x304
 #define COHERENCY_NONE      31u
@@ -586,6 +591,13 @@ gpu_reset(void)
  * The cores, as panfrost powers them (panfrost_gpu_power_on()): the L2 and waited for, then the shader cores, then the
  * tiler. False, and which did not come, if one did not.
  */
+static bool mali_cores_asleep;
+static bool mali_display_asleep;
+static int mali_pm_event;
+static uint64_t mali_touch_last;
+static uint64_t mali_8895_busy_acc;
+static int mali_8895_level;
+
 static bool
 gpu_cores_on(const char **which)
 {
@@ -606,7 +618,24 @@ gpu_cores_on(const char **which)
 		*which = "the tiler";
 		return false;
 	}
+	mali_cores_asleep = false;
 	return true;
+}
+
+static void
+gpu_cores_off(void)
+{
+	uint32_t tiler;
+
+	if (mali == 0 || mali_cores_asleep) {
+		return;
+	}
+	tiler = rd(mali, TILER_PRESENT);
+	wr(mali, TILER_PWROFF, tiler);
+	(void)wait_for(mali, TILER_READY, tiler, 0, CORES_WAIT_US);
+	wr(mali, SHADER_PWROFF, shader_mask);
+	(void)wait_for(mali, SHADER_READY, shader_mask, 0, CORES_WAIT_US);
+	mali_cores_asleep = true;
 }
 
 /* ---- one job ---- */
@@ -1718,6 +1747,12 @@ hakios_mali_submit(uint64_t chain, bool fragment)
 
 	lck_mtx_lock(&mali_job_lock);
 	lck_mtx_lock(&mali_lock);
+	if (mali_cores_asleep) {
+		const char *which = "cores";
+		if (!gpu_cores_on(&which)) {
+			printf("mali: submit wake failed (%s)\n", which);
+		}
+	}
 	wr(mali, JOB_INT_CLEAR, (1u << slot) | (1u << (slot + 16)));
 	wr(mali, js + JS_HEAD_NEXT_LO, (uint32_t)chain);
 	wr(mali, js + JS_HEAD_NEXT_HI, (uint32_t)(chain >> 32));
@@ -1853,6 +1888,33 @@ hakios_mali_frame(void)
 {
 	__atomic_store_n(&gov_frame_last, mach_absolute_time(), __ATOMIC_RELAXED);
 }
+extern bool hakios_abox_active(void);
+void hakios_mali_audio_wake(void);
+void
+hakios_mali_audio_wake(void)
+{
+	if (is_8895 && __atomic_load_n(&mali_display_asleep, __ATOMIC_ACQUIRE)) {
+		(void)thread_wakeup_prim((event_t)&mali_pm_event, FALSE, THREAD_AWAKENED);
+	}
+}
+void hakios_mali_display(bool asleep);
+void
+hakios_mali_display(bool asleep)
+{
+	__atomic_store_n(&mali_display_asleep, asleep, __ATOMIC_RELEASE);
+	(void)thread_wakeup_prim((event_t)&mali_pm_event, FALSE, THREAD_AWAKENED);
+}
+void hakios_mali_touch(void);
+void
+hakios_mali_touch(void)
+{
+	__atomic_store_n(&mali_touch_last, mach_absolute_time(), __ATOMIC_RELEASE);
+	if (is_8895 && !__atomic_load_n(&mali_display_asleep, __ATOMIC_ACQUIRE) &&
+	    __atomic_load_n(&mali_8895_level, __ATOMIC_ACQUIRE) > 0) {
+		(void)thread_wakeup_prim((event_t)&mali_pm_event, FALSE, THREAD_AWAKENED);
+	}
+}
+
 static bool gov_on;
 static unsigned gov_level, gov_cap = GOV_LEVELS - 1, gov_down, gov_failed;
 static uint64_t gov_since, gov_busy;
@@ -2093,6 +2155,9 @@ mali_worker(__unused void *parameter, __unused wait_result_t result)
 		sec_jobs++;
 		sec_busy += ended - job_began;
 		sec_queued += job_began - queued;
+		if (is_8895) {
+			__atomic_fetch_add(&mali_8895_busy_acc, ended - job_began, __ATOMIC_RELAXED);
+		}
 		lck_mtx_unlock(&mali_queue_lock);
 		wakeup((caddr_t)&mali_done_seq);
 		wakeup((caddr_t)&mali_queue_head);       /* (room in the queue) */
@@ -2131,8 +2196,14 @@ hakios_mali_enqueue(uint64_t chain, bool fragment)
 		__atomic_store_n(&mali_completion->submitted64, seq, __ATOMIC_RELEASE);
 		__atomic_store_n(&mali_completion->submitted, (uint32_t)seq, __ATOMIC_RELEASE);
 	}
+	bool wake_gpu = (is_8895 && mali_queue_count >= 2 &&
+	    !__atomic_load_n(&mali_display_asleep, __ATOMIC_ACQUIRE) &&
+	    __atomic_load_n(&mali_8895_level, __ATOMIC_ACQUIRE) >= 3);
 	lck_mtx_unlock(&mali_queue_lock);
 	wakeup((caddr_t)&mali_queue_count);
+	if (wake_gpu) {
+		(void)thread_wakeup_prim((event_t)&mali_pm_event, FALSE, THREAD_AWAKENED);
+	}
 	return seq;
 }
 
@@ -2212,8 +2283,8 @@ mali_thread(__unused void *parameter, __unused wait_result_t result)
 		int eg0 = hakios_acpm_dvfs_get(0x0B040004u, &g0);
 		int eg1 = hakios_acpm_dvfs_set(0x0B040004u, 546000u);
 		int eg2 = hakios_acpm_dvfs_get(0x0B040004u, &g1);
-		int ec0 = hakios_acpm_dvfs_set(0x0B040002u, 1690000u);
-		int ec1 = hakios_acpm_dvfs_set(0x0B040003u, 1794000u);
+		int ec0 = hakios_acpm_dvfs_set(0x0B040002u, 1794000u);
+		int ec1 = hakios_acpm_dvfs_set(0x0B040003u, 1690000u);
 		(void)hakios_acpm_dvfs_get(0x0B040002u, &c0);
 		(void)hakios_acpm_dvfs_get(0x0B040003u, &c1);
 		if (eg1 == 0) {
@@ -2223,19 +2294,44 @@ mali_thread(__unused void *parameter, __unused wait_result_t result)
 		    em, ei, g0, g1, eg0, eg1, eg2, c0, ec0, c1, ec1);
 	}
 
+	uint64_t prev_tick = mach_absolute_time(), last_status_log = prev_tick, touch_span, status_span;
+	nanoseconds_to_absolutetime(250ull * NSEC_PER_MSEC, &touch_span);
+	nanoseconds_to_absolutetime(20ull * NSEC_PER_SEC, &status_span);
+
 	for (unsigned tick = 1;; tick++) {
-		delay(is_8895 ? 50 * 1000 : 1000 * 1000);
+		static uint32_t cur_g3d = 546000u, cur_mif = 1794000u, cur_int = 667000u;
+		/* 0: full 546/1794/667, 1: 455/1540/534, 2: 385/1352/400, 3: 260/1352/400, 4(awake idle): 260/1014/400, 5(doze): 260/676/200 */
+		static int level = 0, therm_cap = 0;
+		static uint32_t idle_windows = 0;
+		static bool was_asleep = false;
+		bool asleep_before = __atomic_load_n(&mali_display_asleep, __ATOMIC_ACQUIRE);
+		uint64_t wait_span, deadline, now;
+		uint32_t wait_ms = is_8895 ? (asleep_before ? 5000u : 100u) : 1000u;
+
+		nanoseconds_to_absolutetime((uint64_t)wait_ms * NSEC_PER_MSEC, &wait_span);
+		deadline = mach_absolute_time() + wait_span;
+		(void)assert_wait_deadline((event_t)&mali_pm_event, THREAD_UNINT, deadline);
+		if (__atomic_load_n(&mali_display_asleep, __ATOMIC_ACQUIRE) != asleep_before ||
+		    (asleep_before && level == 5 && hakios_abox_active())) {
+			(void)thread_wakeup_prim((event_t)&mali_pm_event, FALSE, THREAD_AWAKENED);
+		}
+		(void)thread_block(NULL);
+
+		now = mach_absolute_time();
+		bool asleep = __atomic_load_n(&mali_display_asleep, __ATOMIC_ACQUIRE);
 		if (is_8895) {
-			extern bool hakios_s6e3ha8_asleep(void);
-			static uint32_t cur_g3d = 546000u, cur_mif = 1794000u;
-			static int level = 0; /* 0: 546/1794, 1: 455/1540, 2: 385/1540, 3: 260/1352, 4(doze): 260/1014 */
-			static bool was_asleep = false;
-			bool asleep = hakios_s6e3ha8_asleep();
+			bool prev_asleep = was_asleep;
 			bool wake_edge = was_asleep && !asleep;
+			int prev_therm_cap = therm_cap;
 			was_asleep = asleep;
-			if (!asleep && !wake_edge && level != 4 && (tick % 20) != 0) {
-				goto skip_acpm;
-			}
+
+			uint64_t elapsed = now > prev_tick ? now - prev_tick : 1;
+			prev_tick = now;
+			uint64_t busy_ticks = __atomic_exchange_n(&mali_8895_busy_acc, 0, __ATOMIC_RELAXED);
+			uint32_t busy_pct = (uint32_t)(busy_ticks * 100 / elapsed);
+			uint64_t tlast = __atomic_load_n(&mali_touch_last, __ATOMIC_ACQUIRE);
+			bool touch_on = (tlast != 0 && now >= tlast && (now - tlast) <= touch_span);
+
 			int32_t t_big = hakios_exynos_tmu_zone_mc(0);
 			int32_t t_lit = hakios_exynos_tmu_zone_mc(1);
 			int32_t t_g3d = hakios_exynos_tmu_zone_mc(2);
@@ -2243,36 +2339,53 @@ mali_thread(__unused void *parameter, __unused wait_result_t result)
 			if (t_big > t_max) t_max = t_big;
 			if (t_lit > t_max) t_max = t_lit;
 
-			int next = level;
-			if (asleep) {
-				next = 4;
-			} else {
-				int therm = 0;
-				if ((t_g3d != (-273000) && t_g3d >= 88000) || (t_max != (-273000) && t_max >= 92000)) {
-					therm = 3;
-				} else if ((t_g3d != (-273000) && t_g3d >= 82000) || (t_max != (-273000) && t_max >= 85000)) {
-					therm = 2;
-				} else if (t_g3d != (-273000) && t_g3d >= 75000) {
-					therm = 1;
-				}
-				if (level == 4) {
-					next = therm;
-				} else if (therm > level) {
-					next = therm;
-				} else if (therm < level) {
-					/* 5 C hysteresis before stepping back up */
-					int32_t up_g3d = level == 3 ? 83000 : (level == 2 ? 77000 : 70000);
-					int32_t up_max = level == 3 ? 87000 : 80000;
-					if ((t_g3d == (-273000) || t_g3d <= up_g3d) && (t_max == (-273000) || t_max <= up_max)) {
-						next = therm;
-					}
+			int therm = 0;
+			if ((t_g3d != (-273000) && t_g3d >= 84000) || (t_max != (-273000) && t_max >= 88000)) {
+				therm = 3;
+			} else if ((t_g3d != (-273000) && t_g3d >= 78000) || (t_max != (-273000) && t_max >= 82000)) {
+				therm = 2;
+			} else if ((t_g3d != (-273000) && t_g3d >= 72000) || (t_max != (-273000) && t_max >= 76000)) {
+				therm = 1;
+			}
+			if (therm > therm_cap) {
+				therm_cap = therm;
+			} else if (therm < therm_cap) {
+				int32_t up_g3d = therm_cap == 3 ? 79000 : (therm_cap == 2 ? 73000 : 67000);
+				int32_t up_max = therm_cap == 3 ? 83000 : (therm_cap == 2 ? 77000 : 71000);
+				if ((t_g3d == (-273000) || t_g3d <= up_g3d) && (t_max == (-273000) || t_max <= up_max)) {
+					therm_cap = therm;
 				}
 			}
-			static const uint32_t g3d_tbl[] = { 546000u, 455000u, 385000u, 260000u, 260000u };
-			static const uint32_t mif_tbl[] = { 1794000u, 1540000u, 1540000u, 1352000u, 1014000u };
+
+			int next;
+			if (asleep) {
+				next = hakios_abox_active() ? 4 : 5;
+				idle_windows = 0;
+			} else {
+				int load_want;
+				if (wake_edge || busy_pct >= 25) {
+					load_want = 0;
+					idle_windows = 0;
+				} else if (touch_on || busy_pct >= 10) {
+					load_want = 1;
+					idle_windows = 0;
+				} else if (busy_pct >= 4) {
+					load_want = 2;
+					idle_windows = 0;
+				} else if (++idle_windows >= 3) {
+					load_want = 4;
+				} else {
+					load_want = (level == 5 ? 0 : level);
+				}
+				next = load_want > therm_cap ? load_want : therm_cap;
+			}
+			static const uint32_t g3d_tbl[] = { 546000u, 455000u, 385000u, 260000u, 260000u, 260000u };
+			static const uint32_t mif_tbl[] = { 1794000u, 1540000u, 1352000u, 1352000u, 1014000u, 676000u };
+			static const uint32_t int_tbl[] = { 667000u, 534000u, 400000u, 400000u, 400000u, 200000u };
 			uint32_t want_g3d = g3d_tbl[next];
 			uint32_t want_mif = mif_tbl[next];
-			if (want_g3d != cur_g3d || want_mif != cur_mif) {
+			uint32_t want_int = int_tbl[next];
+			if (want_g3d != cur_g3d || want_mif != cur_mif || want_int != cur_int) {
 				if (want_g3d != cur_g3d) {
 					(void)hakios_acpm_dvfs_set(0x0B040004u, want_g3d);
 					cur_g3d = want_g3d;
@@ -2282,18 +2395,48 @@ mali_thread(__unused void *parameter, __unused wait_result_t result)
 					(void)hakios_acpm_dvfs_set(0x0B040000u, want_mif);
 					cur_mif = want_mif;
 				}
+				if (want_int != cur_int) {
+					(void)hakios_acpm_dvfs_set(0x0B040001u, want_int);
+					cur_int = want_int;
+				}
 				level = next;
-				say("mali: ACPM8895 %s (g3d %d.%d C, max %d.%d C): g3d=%u mif=%u kHz\n",
-				    asleep ? "doze" : "therm",
-				    t_g3d / 1000, (t_g3d < 0 ? -t_g3d : t_g3d) % 1000 / 100,
-				    t_max / 1000, (t_max < 0 ? -t_max : t_max) % 1000 / 100,
-				    cur_g3d, cur_mif);
+				__atomic_store_n(&mali_8895_level, level, __ATOMIC_RELEASE);
+				if (asleep != prev_asleep || therm_cap != prev_therm_cap) {
+					say("mali: ACPM8895 %s (g3d %d.%d C, max %d.%d C): g3d=%u mif=%u int=%u kHz\n",
+					    asleep ? "doze" : (therm_cap ? "therm" : "wake"),
+					    t_g3d / 1000, (t_g3d < 0 ? -t_g3d : t_g3d) % 1000 / 100,
+					    t_max / 1000, (t_max < 0 ? -t_max : t_max) % 1000 / 100,
+					    cur_g3d, cur_mif, cur_int);
+				}
+			} else if (level != next) {
+				level = next;
+				__atomic_store_n(&mali_8895_level, level, __ATOMIC_RELEASE);
+			}
+			if (asleep && !mali_cores_asleep) {
+				lck_mtx_lock(&mali_job_lock);
+				lck_mtx_lock(&mali_lock);
+				if (!mali_cores_asleep && __atomic_load_n(&mali_display_asleep, __ATOMIC_ACQUIRE)) {
+					gpu_cores_off();
+				}
+				lck_mtx_unlock(&mali_lock);
+				lck_mtx_unlock(&mali_job_lock);
+			} else if (!asleep && mali_cores_asleep) {
+				lck_mtx_lock(&mali_job_lock);
+				lck_mtx_lock(&mali_lock);
+				if (mali_cores_asleep && !__atomic_load_n(&mali_display_asleep, __ATOMIC_ACQUIRE)) {
+					const char *which = "cores";
+					if (!gpu_cores_on(&which)) {
+						say("mali: wake cores failed (%s)\n", which);
+					}
+				}
+				lck_mtx_unlock(&mali_lock);
+				lck_mtx_unlock(&mali_job_lock);
 			}
 		}
-	skip_acpm:
-		if (tick % (is_8895 ? 400 : 20) != 0) {
+		if (asleep || (is_8895 ? (now - last_status_log < status_span) : ((tick % 20) != 0))) {
 			continue;
 		}
+		last_status_log = now;
 		printf("mali: step %u of %u; user space says %u%s; %u clients, %u buffers, %u job chains (%u failed), "
 		    "%u pictures shown; %llu MB of the GPU's 4 GB of addresses in use\n", reached, STEPS, user_said,
 		    user_said == 1 ? " -- a program ran a job on the GPU" : "", gMaliClients, gMaliBuffers, gMaliSubmits,

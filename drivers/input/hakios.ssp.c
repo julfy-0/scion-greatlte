@@ -560,7 +560,7 @@ hello(void)
 {
 	mcu_req(true);
 	if (no_hello) {
-		delay(1000);
+		sleep_ms(1);
 		return true;
 	}
 	for (int count = 0; !mcu_resp(); count++) {
@@ -572,9 +572,9 @@ hello(void)
 		sleep_ms(1);
 		if (count % 20 == 19) {
 			mcu_req(false);
-			delay(1000);
+			sleep_ms(1);
 			mcu_req(true);
-			delay(1000);
+			sleep_ms(1);
 		}
 	}
 	return true;
@@ -582,10 +582,13 @@ hello(void)
 
 /* one read frame: what the chip has, into the transport layer */
 static bool
-ssi_rx(void)
+ssi_rx(bool *got)
 {
 	uint16_t len, len2;
 
+	if (got != NULL) {
+		*got = false;
+	}
 	if (is_8895) {
 		memset(txf, 0, 2);
 		txf[0] = 0x20;  /* SSI_READ_HD (BCM4774 half-duplex 1-byte length) */
@@ -595,7 +598,7 @@ ssi_rx(void)
 		last_status = rxf[0];
 		len = rxf[1];
 		if (len == 0) {
-			len = 254;
+			return true;
 		}
 		if (len > 254) {
 			len = 254;
@@ -612,6 +615,9 @@ ssi_rx(void)
 		}
 		log_frame("rx", rxf, (size_t)len + 2);
 		feed(rxf + 2, len);
+		if (len > 0 && got != NULL) {
+			*got = true;
+		}
 		return true;
 	}
 	memset(txf, 0, 3);
@@ -639,6 +645,9 @@ ssi_rx(void)
 	}
 	log_frame("rx", rxf, (size_t)len + 3);
 	feed(rxf + 3, len);
+	if (len > 0 && got != NULL) {
+		*got = true;
+	}
 	return true;
 }
 
@@ -709,7 +718,11 @@ exchange(const uint8_t *p, size_t n)
 		return false;
 	}
 	while (ok && host_req() && frames++ < 64) {
-		ok = ssi_rx() && pay_ack();
+		bool got = false;
+		ok = ssi_rx(&got) && pay_ack();
+		if (!got) {
+			break;
+		}
 	}
 	for (size_t at = 0; ok && at < n;) {
 		size_t chunk = n - at > SHUB_SSI_PAYLOAD - 8 ? SHUB_SSI_PAYLOAD - 8 : n - at;
@@ -717,7 +730,11 @@ exchange(const uint8_t *p, size_t n)
 		ok = ssi_tx(p + at, chunk) && pay_ack();
 		at += chunk;
 		while (ok && host_req() && frames++ < 64) {
-			ok = ssi_rx() && pay_ack();
+			bool got = false;
+			ok = ssi_rx(&got) && pay_ack();
+			if (!got) {
+				break;
+			}
 		}
 	}
 	mcu_req(false);
@@ -725,10 +742,10 @@ exchange(const uint8_t *p, size_t n)
 }
 
 /*
- * read what the chip has for `ms`, or until `done()`: HOST_REQ looked at every idle_us (half a millisecond while the
- * firmware loads and answers are awaited; 4 ms once the sensors run, where samples come every 20 ms or slower)
+ * read what the chip has for `ms`, or until `done()`: HOST_REQ looked at every idle_us (1 ms while the firmware
+ * loads and answers are awaited; 8 ms once the sensors run, where samples come every 20 ms or slower)
  */
-static uint32_t idle_us = 500;
+static uint32_t idle_us = 1000;
 
 static void
 pump(uint32_t ms, bool (*done)(void))
@@ -740,8 +757,13 @@ pump(uint32_t ms, bool (*done)(void))
 			return;
 		}
 		if (host_req()) {
+			uint64_t before = bytes_in;
 			(void)exchange(NULL, 0);
-		} else if (idle_us >= 1000) {
+			if (bytes_in != before) {
+				continue;
+			}
+		}
+		if (idle_us >= 1000) {
 			delay_for_interval(idle_us, NSEC_PER_USEC);
 		} else {
 			delay(idle_us);
@@ -965,10 +987,13 @@ send_reliable(const uint8_t *payload, uint16_t size)
 				break;
 			}
 			if (host_req()) {
+				uint64_t before = bytes_in;
 				(void)exchange(NULL, 0);
-			} else {
-				delay(200);
+				if (bytes_in != before) {
+					continue;
+				}
 			}
+			delay_for_interval(1, NSEC_PER_MSEC);
 		}
 	}
 	tl.tx_rel = (uint8_t)(rel + 1);
@@ -1531,12 +1556,16 @@ static volatile bool console_cmd_pending;
 static char console_cmd[64];
 static void console_do(void);
 
+extern bool hakios_panel_asleep(void);
+
 static void
 run(void)
 {
 	static const struct { uint8_t id; uint32_t ms; } slow[] = { { SSP_LIGHT, 200 }, { SSP_PROXIMITY, 200 },
 		                                                   { SSP_PRESSURE, 200 } };
 	uint32_t frames_at_time = 0;
+	bool was_asleep = false;
+	uint64_t saved_enabled = 0;
 
 	for (uint8_t id = 0; id < SSP_SENSORS; id++) {
 		uint32_t ms = period_ms;
@@ -1552,8 +1581,43 @@ run(void)
 		say("shub: 6: sensor %u on, every %u ms: %s\n", id, ms, sensor_on(id, ms) ? "taken" : "NOT taken");
 	}
 	state = "running";
-	idle_us = 4000;
+	idle_us = 8000;
 	for (;;) {
+		bool asleep = hakios_panel_asleep();
+		if (asleep && !was_asleep) {
+			saved_enabled = ssp.enabled;
+			for (uint8_t id = 0; id < SSP_SENSORS; id++) {
+				if (saved_enabled & (1ull << id)) {
+					uint8_t b[5] = { id, 0, 0, 0, 0 };
+					(void)ssp_cmd(SSP_SENSOR_REMOVE, SSP_AP2HUB_WRITE, 0, b, 5);
+					ssp.enabled &= ~(1ull << id);
+				}
+			}
+			idle_us = 8000;
+			pump(50, NULL);
+			idle_us = 250000;
+			was_asleep = true;
+		} else if (!asleep && was_asleep) {
+			idle_us = 8000;
+			was_asleep = false;
+			if (host_req()) {
+				(void)exchange(NULL, 0);
+			}
+			for (uint8_t id = 0; id < SSP_SENSORS; id++) {
+				if (saved_enabled & (1ull << id)) {
+					uint32_t ms = period_ms;
+					for (unsigned i = 0; i < sizeof(slow) / sizeof(slow[0]); i++) {
+						if (slow[i].id == id) {
+							ms = slow[i].ms;
+						}
+					}
+					(void)sensor_on(id, ms);
+				}
+			}
+			send_time();
+			saved_enabled = 0;
+		}
+
 		uint64_t on = console_want_on, off = console_want_off;
 
 		if (on | off) {
@@ -1563,16 +1627,30 @@ run(void)
 				uint8_t b[5] = { id, 0, 0, 0, 0 };
 
 				if (on & (1ull << id)) {
-					say("shub: sensor %u on: %s\n", id, sensor_on(id, period_ms) ? "taken" : "NOT taken");
+					if (asleep) {
+						saved_enabled |= (1ull << id);
+					} else {
+						say("shub: sensor %u on: %s\n", id, sensor_on(id, period_ms) ? "taken" : "NOT taken");
+					}
 				}
-				if ((off & (1ull << id)) && ssp_cmd(SSP_SENSOR_REMOVE, SSP_AP2HUB_WRITE, 0, b, 5)) {
-					ssp.enabled &= ~(1ull << id);
-					say("shub: sensor %u off\n", id);
+				if ((off & (1ull << id)) && (!asleep || (saved_enabled & (1ull << id)))) {
+					saved_enabled &= ~(1ull << id);
+					if (!asleep && ssp_cmd(SSP_SENSOR_REMOVE, SSP_AP2HUB_WRITE, 0, b, 5)) {
+						ssp.enabled &= ~(1ull << id);
+						say("shub: sensor %u off\n", id);
+					}
 				}
 			}
 		}
 		if (console_cmd_pending) {
 			console_do();
+		}
+		if (asleep) {
+			if (host_req()) {
+				(void)exchange(NULL, 0);
+			}
+			delay_for_interval(250, NSEC_PER_MSEC);
+			continue;
 		}
 		pump(100, NULL);
 		if (ssp.frames - frames_at_time >= 3000) {

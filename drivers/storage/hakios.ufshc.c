@@ -3337,10 +3337,14 @@ bool
 ufshc_own_probe(void)
 {
 	uint32_t mode = 4;
-	char name[32] = "pci";
+	char name[32] = "pci", platform[24] = "";
 
 	PE_parse_boot_argn("ufs_native", &mode, sizeof(mode));
-	/* ufs_native_soc=NAME: the controller own mode takes: pci (QEMU's, the default), sm7325, exynos9810 */
+	if (PE_parse_boot_arg_str("loader_platform", platform, sizeof(platform)) &&
+	    strcmp(platform, "greatlte") == 0) {
+		strlcpy(name, "exynos8895", sizeof(name));
+	}
+	/* ufs_native_soc=NAME: the controller own mode takes: pci (QEMU's, the default), sm7325, exynos8895, exynos9810 */
 	(void)PE_parse_boot_arg_str("ufs_native_soc", name, sizeof(name));
 	return hc_own_probe(name, mode, 0);
 }

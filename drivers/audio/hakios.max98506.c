@@ -221,7 +221,16 @@ amp_stop(void)
 {
 	lck_mtx_lock(&amp_lock);
 	if (playing) {
-		(void)raw_write(REG_GLOBAL_ENABLE, 0x00);
+		int err = EIO;
+		for (int attempt = 0; attempt < 3; attempt++) {
+			err = raw_write(REG_GLOBAL_ENABLE, 0x00);
+			if (err == 0) {
+				break;
+			}
+		}
+		if (err != 0) {
+			say("max98506: amp_stop REG_GLOBAL_ENABLE write failed (%d)\n", err);
+		}
 		for (uint64_t dl = deadline_us(RAMP_US); mach_absolute_time() < dl;) {
 		}
 		playing = false;

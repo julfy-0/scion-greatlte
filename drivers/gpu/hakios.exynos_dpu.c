@@ -612,6 +612,9 @@ hakios_scanout_detach(const char *why)
 	hakios_keep("exynos_dpu: detach (%s)", why);
 	say("exynos_dpu: back to the boot loader's window (%s)\n", why);
 	if (mode == 2) {
+		if (is_8895) {
+			wr(decon, DATA_PATH_0, 1u << (4 * win));
+		}
 		wr(decon, DATA_PATH_1, boot_data_path_1);
 	}
 	wr(idma(boot_type), IDMA_BASE_Y, boot_base);
@@ -620,6 +623,19 @@ hakios_scanout_detach(const char *why)
 	wr(decon, SHADOW_REQ, rd(decon, SHADOW_REQ) | SHADOW_ALL);
 	if (wait_taken(100) != 0) {
 		say("exynos_dpu: the DECON has not taken it after 100 ms (shadow request %x)\n", rd(decon, SHADOW_REQ));
+		if (is_8895) {
+			wr(decon, GLOBAL_CONTROL, rd(decon, GLOBAL_CONTROL) & ~GC_RUN);
+			wr(decon, SHADOW_REQ, rd(decon, SHADOW_REQ) | SHADOW_ALL);
+			IOSleep(25);
+			wr(decon, DATA_PATH_0, 1u << (4 * win));
+			wr(decon, DATA_PATH_1, boot_data_path_1);
+			wr(decon, GLOBAL_CONTROL, rd(decon, GLOBAL_CONTROL) | GC_RUN);
+			__asm__ volatile ("dsb sy" ::: "memory");
+			wr(decon, SHADOW_REQ, rd(decon, SHADOW_REQ) | SHADOW_ALL);
+			int rec = wait_taken(100);
+			say("exynos_dpu: forced DECON recovery %s (shadow request %x, ctl %x)\n",
+			    rec == 0 ? "succeeded" : "FAILED", rd(decon, SHADOW_REQ), rd(decon, GLOBAL_CONTROL));
+		}
 	}
 	mode = 0;
 	channel_type = boot_type;
@@ -675,11 +691,9 @@ attach_vgf0(uint64_t phys, uint32_t width, uint32_t height, uint32_t rowbytes)
 		for (unsigned t = 0; t < 1000 && ((rd(i, IDMA_ENABLE) | rd(d, DPP_ENABLE)) & (1u << 24)); t++) {
 			IOSleep(1);
 		}
-		/* dpp_reg_init() for VGF0 on Exynos 8895 (N950F dpp_reg.c) */
+		/* dpp_reg_init() for VGF0 on Exynos 8895 (N950F dpp_reg.c), matching G0's enabled state */
 		wr(i, IDMA_IRQ, (0xfbu << 16) | 1u);
 		wr(d, DPP_IRQ, (0x21u << 16) | 1u);
-		wr(i, IDMA_ENABLE, rd(i, IDMA_ENABLE) | (0x3u << 9));
-		wr(d, DPP_ENABLE, rd(d, DPP_ENABLE) | (0x7u << 8));
 		wr(i, 0x034, 0x44444444u);
 		wr(i, 0x038, 0x44444444u);
 		wr(i, 0x05c, 630000u << 1);
@@ -698,13 +712,13 @@ attach_vgf0(uint64_t phys, uint32_t width, uint32_t height, uint32_t rowbytes)
 	wr(i, IDMA_BASE_C, is_8895 ? 0u : (uint32_t)phys);
 	wr(i, IDMA_DEADLOCK, rd(bi, IDMA_DEADLOCK));
 	wr(i, IDMA_BUS_CON, rd(bi, IDMA_BUS_CON));
-	wr(i, IDMA_GATING, is_8895 ? 0x7fu : rd(bi, IDMA_GATING));
+	wr(i, IDMA_GATING, is_8895 ? 0xffu : rd(bi, IDMA_GATING));
 	if (!is_8895) {
 		wr(i, IDMA_REQ_DEST, rd(bi, IDMA_REQ_DEST));
 	}
 	/* the DPP: ARGB as the boot channel's, the sizes, the scaler */
 	if (is_8895) {
-		wr(d, DPP_IN_CON, (rd(d, DPP_IN_CON) & ~((1u << 11) | (1u << 10) | (7u << 16))) | (1u << 10));
+		wr(d, DPP_IN_CON, 0);
 	} else {
 		wr(d, DPP_IN_CON, (rd(d, DPP_IN_CON) & ~DPP_IN_KEEP) | (dpp_in & DPP_IN_KEEP));
 	}
@@ -719,17 +733,38 @@ attach_vgf0(uint64_t phys, uint32_t width, uint32_t height, uint32_t rowbytes)
 		hakios_keep("exynos_dpu: VGF0 force err=%x irq=%x shd(in=%x src=%x img=%x y=%x)",
 		    rd(i, IDMA_CFG_ERR) & 0x7ff, rd(i, IDMA_IRQ), rd(i, 0x808), rd(i, 0x810),
 		    rd(i, 0x818), rd(i, 0x840));
+		wr(i, IDMA_ENABLE, rd(i, IDMA_ENABLE) & ~SFR_UPDATE_FORCE);
+		wr(d, DPP_ENABLE, rd(d, DPP_ENABLE) & ~SFR_UPDATE_FORCE);
 	}
 	dump_channel("set up,", IDMA_VGF0);
 	if (wait_taken(100) != 0) {
 		say("exynos_dpu: a shadow update is still pending (%x): not taken\n", rd(decon, SHADOW_REQ));
 		return -1;
 	}
-	/* the window to VGF0 */
+	/* the window to VGF0 (Exynos 8895 win 5 is hardwired to channel 5 / G0, so move to dpp_win 0) */
+	uint32_t dpp_win = (is_8895 && win == 5) ? 0 : win;
+	if (dpp_win != win) {
+		static const uint32_t win_offs[] = { 0x00, 0x04, 0x08, 0x0c, 0x10, 0x14, 0x18, 0x1c };
+		for (unsigned k = 0; k < sizeof(win_offs) / sizeof(win_offs[0]); k++) {
+			uint32_t off = win_offs[k];
+			wr(decon, 0x1000 + 0x30 * dpp_win + off, rd(decon, 0x1000 + 0x30 * win + off));
+		}
+		if (rd(decon, 0x101c + 0x30 * dpp_win) == 0) {
+			wr(decon, 0x101c + 0x30 * dpp_win, pw * ph);
+		}
+		say("exynos_dpu: win%u -> win%u pcnt=%u\n", win, dpp_win, rd(decon, 0x101c + 0x30 * dpp_win));
+	}
+	if (is_8895) {
+		wr(i, IDMA_IRQ, (0xfbu << 16) | 1u);
+		wr(d, DPP_IRQ, (0x21u << 16) | 1u);
+	}
 	frames = rd(decon, FRAME_COUNT);
 	mode = 2;
 	channel_type = IDMA_VGF0;
-	wr(decon, DATA_PATH_1, (path1 & ~(7u << (4 * win))) | (uint32_t)CHANNEL_VGF0 << (4 * win));
+	wr(decon, DATA_PATH_1, (path1 & ~(7u << (4 * dpp_win))) | ((uint32_t)CHANNEL_VGF0 << (4 * dpp_win)));
+	if (dpp_win != win) {
+		wr(decon, DATA_PATH_0, (rd(decon, DATA_PATH_0) & ~(1u << (4 * win))) | (1u << (4 * dpp_win)));
+	}
 	__asm__ volatile ("dsb sy" ::: "memory");
 	wr(decon, SHADOW_REQ, rd(decon, SHADOW_REQ) | SHADOW_ALL);
 	if (wait_taken(100) != 0) {
@@ -740,17 +775,27 @@ attach_vgf0(uint64_t phys, uint32_t width, uint32_t height, uint32_t rowbytes)
 	for (unsigned ms = 0; ms < 100 && rd(decon, FRAME_COUNT) - frames < 3; ms++) {
 		IOSleep(1);
 	}
+	uint32_t refr = rd(decon, FRAME_COUNT) - frames;
+	uint32_t err740 = is_8895 ? rd(i, 0x740) : 0;
 	errors_i = rd(i, IDMA_CFG_ERR) & 0x7ff;
 	errors_d = rd(d, DPP_CFG_ERR) & 0x1f;
 	irq_i = rd(i, IDMA_IRQ) & IDMA_IRQ_ERRORS;
 	irq_d = rd(d, DPP_IRQ) & DPP_IRQ_ERRORS;
 	dump_channel("after the switch,", IDMA_VGF0);
-	hakios_keep("exynos_dpu: VGF0 %u refr: idma_err=%x dpp_err=%x idma_irq=%x dpp_irq=%x (raw=%x/%x)",
-	    rd(decon, FRAME_COUNT) - frames, errors_i, errors_d, irq_i, irq_d,
+	hakios_keep("exynos_dpu: VGF0 win%u %u refr: idma_err=%x err740=%x dpp_err=%x idma_irq=%x dpp_irq=%x (raw=%x/%x)",
+	    dpp_win, refr, errors_i, err740, errors_d, irq_i, irq_d,
 	    rd(i, IDMA_IRQ), rd(d, DPP_IRQ));
-	say("exynos_dpu: VGF0 after %u refreshes: IDMA configuration errors %x, DPP's %x, IDMA error status %x, DPP's %x\n",
-	    rd(decon, FRAME_COUNT) - frames, errors_i, errors_d, irq_i, irq_d);
-	if (errors_i || errors_d || irq_i || irq_d) {
+	say("exynos_dpu: VGF0 win%u after %u refreshes: IDMA configuration errors %x (0x740 %x), DPP's %x, IDMA error status %x, DPP's %x\n",
+	    dpp_win, refr, errors_i, err740, errors_d, irq_i, irq_d);
+	if (refr < 3) {
+		hakios_scanout_detach("VGF0 stalled DECON");
+		return -1;
+	}
+	if (is_8895 && (((rd(i, IDMA_IRQ) & (1u << 16)) == 0) || ((rd(d, DPP_IRQ) & (1u << 16)) == 0))) {
+		hakios_scanout_detach("VGF0 did not scan out");
+		return -1;
+	}
+	if ((is_8895 ? (irq_i || irq_d || errors_d) : (errors_i || errors_d || irq_i || irq_d))) {
 		hakios_scanout_detach("VGF0 reports errors");
 		return -1;
 	}

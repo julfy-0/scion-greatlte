@@ -369,13 +369,17 @@ look(void)
 	}
 }
 
+extern bool hakios_panel_asleep(void);
+
 static void
 tick(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 {
 	uint64_t deadline;
+	uint32_t next_ms;
 
 	look();
-	clock_interval_to_deadline(poll_ms, NSEC_PER_MSEC, &deadline);
+	next_ms = (hakios_panel_asleep() && temp_max_mc < 65000) ? 5000 : poll_ms;
+	clock_interval_to_deadline(next_ms, NSEC_PER_MSEC, &deadline);
 	thread_call_enter_delayed(call, deadline);
 }
 

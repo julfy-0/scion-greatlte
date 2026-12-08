@@ -1634,6 +1634,57 @@ configure_inject(void)
 			conf[i] = ';';
 		}
 	}
+	/* if HakiosControl saved OpenGL ES injection apps in /private/var, override the libhakios-eagl group */
+	{
+		char saved[1024];
+		long sn = (long)read_whole("/private/var/mobile/Library/Preferences/com.hakios.eagl_apps", saved, sizeof(saved) - 1);
+
+		if (sn >= 0) {
+			while (sn > 0 && (saved[sn - 1] == '\n' || saved[sn - 1] == '\r' || saved[sn - 1] == ' ')) {
+				sn--;
+			}
+			saved[sn] = 0;
+			const char *eagl_lib = "/redwood/lib/libhakios-eagl.dylib";
+			char rebuilt[4096];
+			size_t rlen = 0;
+			char *tok = conf, *next;
+
+			while (tok != NULL && *tok != 0) {
+				next = strchr(tok, ';');
+				if (next != NULL) {
+					*next = 0;
+				}
+				while (*tok == ' ') {
+					tok++;
+				}
+				size_t tlen = strlen(tok);
+				if (tlen > 0 && strncmp(tok, eagl_lib, strlen(eagl_lib)) != 0) {
+					if (rlen + tlen + 2 < sizeof(rebuilt)) {
+						if (rlen > 0) {
+							rebuilt[rlen++] = ';';
+						}
+						memcpy(rebuilt + rlen, tok, tlen);
+						rlen += tlen;
+					}
+				}
+				tok = (next != NULL) ? (next + 1) : NULL;
+			}
+			if (sn > 0 && rlen + strlen(eagl_lib) + 1 + (size_t)sn + 2 < sizeof(rebuilt)) {
+				if (rlen > 0) {
+					rebuilt[rlen++] = ';';
+				}
+				size_t llen = strlen(eagl_lib);
+				memcpy(rebuilt + rlen, eagl_lib, llen);
+				rlen += llen;
+				rebuilt[rlen++] = ' ';
+				memcpy(rebuilt + rlen, saved, (size_t)sn);
+				rlen += (size_t)sn;
+			}
+			rebuilt[rlen] = 0;
+			memcpy(conf, rebuilt, rlen + 1);
+			n = (long)rlen;
+		}
+	}
 	if (sysctlbyname("kern.exec_inject", NULL, NULL, conf, (size_t)n + 1) == 0) {
 		printf("init: library insertion: %s\n", conf);
 	} else {

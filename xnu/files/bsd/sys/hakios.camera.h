@@ -23,7 +23,7 @@ struct hakios_camera_frame {
 	uint32_t        header_bytes;   /* this structure's size: the frame's bytes follow */
 	uint32_t        width, height;  /* pixels */
 	uint32_t        stride;         /* bytes from one line to the next */
-	uint32_t        format;         /* 1: MIPI RAW10, four pixels in five bytes */
+	uint32_t        format;         /* 1: MIPI RAW10, four pixels in five bytes; 2: 16-bit LE RAW10 in [9:0] */
 	uint32_t        bayer;          /* the order of a 2x2 cell: 0 RGGB, 1 GRBG, 2 GBRG, 3 BGGR */
 	uint32_t        black;          /* the black level, in 10-bit steps */
 	uint64_t        sequence;       /* the frame's number since the sensor started, from 1 */

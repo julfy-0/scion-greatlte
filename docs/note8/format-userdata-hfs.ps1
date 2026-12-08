@@ -1,5 +1,5 @@
 $ErrorActionPreference = "Stop"
-$dir = "C:\Users\Rafi Saputra\Downloads\note8\userdata-hfs"
+$dir = "$env:USERPROFILE\Downloads\note8\userdata-hfs"
 $expectHead = "e0e03408ad30d1824b88c0ca042338717e9b443a645b5bf26488223e1ad55cfb"
 
 Write-Host "Waiting for TWRP recovery..."

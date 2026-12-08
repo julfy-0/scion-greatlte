@@ -288,6 +288,8 @@ struct eagl {
 	GLint group_blend_func[4];
 	GLuint box;                     /* and one that makes a picture eight times smaller */
 	GLint box_matrix, box_places;
+	GLuint ns_prog;                 /* Night Shift texelFetch blit pass (gl_VertexID, no VBO) */
+	GLint ns_u_tex, ns_u_rgb, ns_u_invert, ns_u_h;
 	GLuint blur4;                   /* and for the four samples of a shadow's blur (blur4_fragment) */
 	GLint blur4_matrix, blur4_places;
 	GLuint halve, vblur;            /* and two for the blur whose radius varies (vblur_level(), vblur_draw_begin()) */
@@ -1137,6 +1139,149 @@ surface_to_texture(struct eagl *e, struct image *image)
 	e->upload_bytes += row * (size_t)image->height;
 }
 
+static bool
+night_shift_poll(float *r, float *g, float *b)
+{
+	static uint32_t last_gen = ~0u;
+	static unsigned poll_tick;
+	static float ns_r = 1.0f, ns_g = 1.0f, ns_b = 1.0f;
+	static bool ns_active;
+
+	if ((poll_tick++ % 15u) == 0u) {
+		uint32_t gen = 0;
+		size_t gsz = sizeof(gen);
+		if (sysctlbyname("kern.hakios.display_cm_gen", &gen, &gsz, NULL, 0) == 0 && gen != last_gen) {
+			char buf[128] = "";
+			size_t bsz = sizeof(buf) - 1;
+			last_gen = gen;
+			if (sysctlbyname("kern.hakios.display_cm", buf, &bsz, NULL, 0) == 0) {
+				int ir = 65536, ig = 65536, ib = 65536;
+				if (sscanf(buf, "%d,%*d,%*d,%*d,%d,%*d,%*d,%*d,%d", &ir, &ig, &ib) == 3) {
+					float fr = (float)ir / 65536.0f;
+					float fg = (float)ig / 65536.0f;
+					float fb = (float)ib / 65536.0f;
+					ns_r = fr < 0.2f ? 0.2f : (fr > 1.0f ? 1.0f : fr);
+					ns_g = fg < 0.2f ? 0.2f : (fg > 1.0f ? 1.0f : fg);
+					ns_b = fb < 0.2f ? 0.2f : (fb > 1.0f ? 1.0f : fb);
+					ns_active = (ns_r < 0.999f || ns_g < 0.999f || ns_b < 0.999f);
+				}
+			}
+		}
+	}
+	if (ns_active) {
+		*r = ns_r;
+		*g = ns_g;
+		*b = ns_b;
+	}
+	return ns_active;
+}
+
+static bool
+night_shift_blit(struct eagl *e, GLuint src_tex, GLuint dst_tex, GLsizei w, GLsizei h, bool invert,
+    float r, float g, float b)
+{
+	if (e->ns_prog == 0) {
+		static const char *vs_src =
+		    "#version 300 es\n"
+		    "void main() {\n"
+		    "  vec2 p = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);\n"
+		    "  gl_Position = vec4(p, 0.0, 1.0);\n"
+		    "}\n";
+		static const char *fs_src =
+		    "#version 300 es\n"
+		    "precision mediump float;\n"
+		    "uniform sampler2D u_tex;\n"
+		    "uniform vec3 u_rgb;\n"
+		    "uniform int u_invert;\n"
+		    "uniform int u_h;\n"
+		    "out vec4 fragColor;\n"
+		    "void main() {\n"
+		    "  int x = int(gl_FragCoord.x);\n"
+		    "  int y = int(gl_FragCoord.y);\n"
+		    "  if (u_invert != 0) y = u_h - 1 - y;\n"
+		    "  vec4 c = texelFetch(u_tex, ivec2(x, y), 0);\n"
+		    "  fragColor = vec4(clamp(c.rgb * u_rgb, 0.0, 1.0), c.a);\n"
+		    "}\n";
+		GLuint vs = glCreateShader(0x8b31 /* GL_VERTEX_SHADER */);
+		GLuint fs = glCreateShader(0x8b30 /* GL_FRAGMENT_SHADER */);
+		GLint ok = 0;
+
+		e->ns_prog = glCreateProgram();
+		glShaderSource(vs, 1, &vs_src, NULL);
+		glCompileShader(vs);
+		glShaderSource(fs, 1, &fs_src, NULL);
+		glCompileShader(fs);
+		glAttachShader(e->ns_prog, vs);
+		glAttachShader(e->ns_prog, fs);
+		glLinkProgram(e->ns_prog);
+		glGetProgramiv(e->ns_prog, 0x8b82 /* GL_LINK_STATUS */, &ok);
+		glDeleteShader(vs);
+		glDeleteShader(fs);
+		if (!ok) {
+			glDeleteProgram(e->ns_prog);
+			e->ns_prog = 0;
+			return false;
+		}
+		e->ns_u_tex = glGetUniformLocation(e->ns_prog, "u_tex");
+		e->ns_u_rgb = glGetUniformLocation(e->ns_prog, "u_rgb");
+		e->ns_u_invert = glGetUniformLocation(e->ns_prog, "u_invert");
+		e->ns_u_h = glGetUniformLocation(e->ns_prog, "u_h");
+	}
+	if (e->ns_prog == 0) {
+		return false;
+	}
+	if (e->writer == 0) {
+		glGenFramebuffers(1, &e->writer);
+	}
+
+	GLint prev_draw_fb = 0, prev_prog = 0, prev_vp[4] = {0}, prev_active = 0, prev_tex = 0;
+	GLboolean prev_scissor = glIsEnabled(GL_SCISSOR_TEST);
+	GLboolean prev_blend = glIsEnabled(0x0be2 /* GL_BLEND */);
+	GLboolean prev_depth = glIsEnabled(0x0b71 /* GL_DEPTH_TEST */);
+	GLboolean prev_stencil = glIsEnabled(0x0b90 /* GL_STENCIL_TEST */);
+	GLboolean prev_cull = glIsEnabled(0x0b44 /* GL_CULL_FACE */);
+	GLboolean prev_mask[4] = {1, 1, 1, 1};
+
+	glGetIntegerv(0x8ca6 /* GL_DRAW_FRAMEBUFFER_BINDING */, &prev_draw_fb);
+	glGetIntegerv(0x8b8d /* GL_CURRENT_PROGRAM */, &prev_prog);
+	glGetIntegerv(0x0ba2 /* GL_VIEWPORT */, prev_vp);
+	glGetIntegerv(0x84e0 /* GL_ACTIVE_TEXTURE */, &prev_active);
+	glActiveTexture(0x84c0 /* GL_TEXTURE0 */);
+	glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
+	glGetBooleanv(0x0c23 /* GL_COLOR_WRITEMASK */, prev_mask);
+
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, e->writer);
+	glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, dst_tex, 0);
+	glViewport(0, 0, w, h);
+	if (prev_scissor) glDisable(GL_SCISSOR_TEST);
+	if (prev_blend) glDisable(0x0be2 /* GL_BLEND */);
+	if (prev_depth) glDisable(0x0b71 /* GL_DEPTH_TEST */);
+	if (prev_stencil) glDisable(0x0b90 /* GL_STENCIL_TEST */);
+	if (prev_cull) glDisable(0x0b44 /* GL_CULL_FACE */);
+	glColorMask(1, 1, 1, 1);
+	glUseProgram(e->ns_prog);
+	glBindTexture(GL_TEXTURE_2D, src_tex);
+	glUniform1i(e->ns_u_tex, 0);
+	glUniform3f(e->ns_u_rgb, r, g, b);
+	glUniform1i(e->ns_u_invert, invert ? 1 : 0);
+	glUniform1i(e->ns_u_h, (GLint)h);
+	glDrawArrays(GL_TRIANGLES, 0, 3);
+	glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+
+	glBindTexture(GL_TEXTURE_2D, (GLuint)prev_tex);
+	glActiveTexture((GLenum)prev_active);
+	glUseProgram((GLuint)prev_prog);
+	glColorMask(prev_mask[0], prev_mask[1], prev_mask[2], prev_mask[3]);
+	if (prev_cull) glEnable(0x0b44 /* GL_CULL_FACE */);
+	if (prev_stencil) glEnable(0x0b90 /* GL_STENCIL_TEST */);
+	if (prev_depth) glEnable(0x0b71 /* GL_DEPTH_TEST */);
+	if (prev_blend) glEnable(0x0be2 /* GL_BLEND */);
+	if (prev_scissor) glEnable(GL_SCISSOR_TEST);
+	glViewport(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prev_draw_fb);
+	return true;
+}
+
 /* What has been drawn into a texture, into its IOSurface, unless it is there (frame_end() waits for it). */
 static void
 target_to_surface(struct eagl *e, struct image *image)
@@ -1147,6 +1292,17 @@ target_to_surface(struct eagl *e, struct image *image)
 
 	image->drawn = false;
 	if (image->mirror != 0) {
+		float nr, ng, nb;
+		bool is_display = (image->width >= 1000 && image->height >= 2000);
+
+		if (is_display && night_shift_poll(&nr, &ng, &nb) &&
+		    night_shift_blit(e, image->texture, image->mirror, image->width, image->height,
+		        image->invert, nr, ng, nb)) {
+			if (IOSurfaceLock(surface, 0, NULL) == 0) {
+				IOSurfaceUnlock(surface, 0, NULL);
+			}
+			return;
+		}
 		GLint read = 0, draw = 0;
 
 		/* the frame into the surface's memory, by the GPU (blit_targets); upside down if it is drawn so */
@@ -1224,6 +1380,15 @@ mirror_to_texture(struct eagl *e, struct image *image)
 	}
 	glTexImage2D(GL_TEXTURE_2D, 0, (GLint)internal_format(GL_BGRA, GL_BGRA), image->width, image->height, 0, GL_BGRA,
 	    GL_UNSIGNED_BYTE, NULL);
+	{
+		float nr, ng, nb;
+		if (image->width >= 1000 && image->height >= 2000 && night_shift_poll(&nr, &ng, &nb) &&
+		    night_shift_blit(e, image->mirror, image->texture, image->width, image->height,
+		        image->invert, 1.0f / nr, 1.0f / ng, 1.0f / nb)) {
+			image->seed = IOSurfaceGetSeed(image->surface);
+			return true;
+		}
+	}
 	glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
 	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
 	if (e->reader == 0) {

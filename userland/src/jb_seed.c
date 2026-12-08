@@ -302,6 +302,7 @@ sync_port_apps(void)
 		char *const ra[] = { "/redwood/bin/reg_app", dst_dir, "com.hakios.control", NULL };
 		run(ra);
 	}
+
 }
 
 int

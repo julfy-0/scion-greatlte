@@ -99,6 +99,7 @@ static struct hakios_hsi2c bus = {
 
 /* ---- the chip ---- */
 #define CMD_SENSE_ON            0x10
+#define CMD_SENSE_OFF           0x11
 #define CMD_FW_CHECK            0x21
 #define CMD_PANEL_INFO          0x23
 #define CMD_READ_ID             0x52
@@ -185,6 +186,7 @@ static uint32_t trace_left;
 
 /* hakios_touch_post() unless the panel is dark and touch_blank=1 says a touch is not to wake it (hakios.s6e3ha8.c) */
 extern bool hakios_panel_touch_blocked(uint32_t type, uint32_t finger);
+extern void hakios_mali_touch(void);
 extern void hakios_w9018_init(void);
 extern bool hakios_spen_near(uint32_t *x, uint32_t *y);
 static uint32_t palm_said;
@@ -224,6 +226,7 @@ handle_event(const uint8_t *e)
 		id--;
 		/* the CPU governor's touch boost (cpufreq_gov=1): a stamp and, at the first event, its thread woken; no wait */
 		hakios_exynos_cpufreq_touch();
+		hakios_mali_touch();
 		if (trace_left > 0) {
 			trace_left--;
 			say("s6sy761: t %llu ms: finger %u %s at %u,%u\n", (unsigned long long)(mach_absolute_time() / 24000), id,
@@ -472,8 +475,43 @@ touch_thread(void *arg, __unused wait_result_t wr_)
 
 	say("s6sy761: step 6: watching the IRQ pin every %u ms; the coordinates are 0-%u x 0-%u\n", POLL_MS, res_x - 1,
 	    res_y - 1);
+	extern bool hakios_panel_asleep(void);
+	extern bool hakios_panel_blanked(void);
 	uint64_t last_errors = bus.errors;
+	bool was_asleep = false;
+	unsigned awake_ticks = 0;
 	for (unsigned tick = 1;; tick++) {
+		/* A full panel sleep and an iOS blank (kern.hakios.display=0) both stop the touch
+		 * chip from generating IRQs. Treat either going dark as the start of a pause and either
+		 * coming back as the point to restore sense, otherwise touches stay dead after a blank. */
+		bool blanked = hakios_panel_blanked();
+		bool asleep = hakios_panel_asleep() || blanked;
+		if (asleep && !was_asleep) {
+			all_up();
+			was_asleep = true;
+		} else if (!asleep && was_asleep) {
+			delay_for_interval(10, NSEC_PER_MSEC);
+			uint32_t e_st = chip_read(CMD_BOOT_STATUS, answer, 1);
+			if (e_st != 0) {
+				hakios_hsi2c_reset(&bus);
+				delay_for_interval(10, NSEC_PER_MSEC);
+				e_st = chip_read(CMD_BOOT_STATUS, answer, 1);
+			}
+			uint32_t e_on = chip_write(CMD_SENSE_ON, NULL, 0);
+			delay_for_interval(10, NSEC_PER_MSEC);
+			uint32_t e_clr = chip_write(CMD_CLEAR_EVENTS, NULL, 0);
+			last_errors = bus.errors;
+			s6sy761_wake_requested = false;
+			was_asleep = false;
+			if (e_st != 0 || e_on != 0 || e_clr != 0 || answer[0] != BOOT_APPLICATION) {
+				say("s6sy761: wake recovery: status=%x(%02x) sense_on=%x clear=%x\n",
+				    e_st, answer[0], e_on, e_clr);
+			}
+		}
+		if (asleep) {
+			delay_for_interval(200, NSEC_PER_MSEC);
+			continue;
+		}
 		for (int rounds = 0; rounds < 4 && irq_low(); rounds++) {
 			read_events();
 		}
@@ -483,10 +521,12 @@ touch_thread(void *arg, __unused wait_result_t wr_)
 			last_errors = bus.errors;
 			if (from_err) {
 				all_up();
+				hakios_hsi2c_reset(&bus);
 				delay_for_interval(10, NSEC_PER_MSEC);
 			}
 			if (chip_read(CMD_BOOT_STATUS, answer, 1) == 0 && answer[0] == BOOT_APPLICATION) {
 				(void)chip_write(CMD_SENSE_ON, NULL, 0);
+				delay_for_interval(10, NSEC_PER_MSEC);
 				if (from_err) {
 					(void)chip_write(CMD_CLEAR_EVENTS, NULL, 0);
 					say("s6sy761: recovered after I2C error: sense on again\n");
@@ -494,7 +534,7 @@ touch_thread(void *arg, __unused wait_result_t wr_)
 			}
 			last_errors = bus.errors;
 		}
-		if (tick % MINUTE_TICKS == 0) {
+		if ((++awake_ticks % MINUTE_TICKS) == 0) {
 			say("s6sy761: a minute: %llu touches, %llu events, %llu transfers, %llu failed (last %x)\n", stats.downs,
 			    stats.events, bus.transfers, bus.errors, bus.last_error);
 		}
@@ -503,7 +543,14 @@ touch_thread(void *arg, __unused wait_result_t wr_)
 			all_up();               /* (no finger left down for good) */
 			break;
 		}
-		delay_for_interval(POLL_MS, NSEC_PER_MSEC);
+		bool any_down = false;
+		for (unsigned f = 0; f < FINGERS; f++) {
+			if (finger_down[f]) {
+				any_down = true;
+				break;
+			}
+		}
+		delay_for_interval(any_down ? 2u : POLL_MS, NSEC_PER_MSEC);
 	}
 out:
 	if (step < 6 && steps < 6) {

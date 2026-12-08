@@ -120,13 +120,203 @@ static NSString *read_audio_info(void) {
 	return [s stringByTrimmingCharactersInSet:[NSCharacterSet newlineCharacterSet]];
 }
 
+@class InjectionPickerVC;
+
 @interface ControlVC : UIViewController
 @property (nonatomic, strong) UILabel *sysLabel;
 @property (nonatomic, strong) UILabel *batLabel;
 @property (nonatomic, strong) UILabel *netLabel;
 @property (nonatomic, strong) UILabel *audLabel;
 @property (nonatomic, strong) UILabel *argsLabel;
+@property (nonatomic, strong) NSTimer *refreshTimer;
 @end
+
+/* a scrollable picker with checkboxes: enable + disable OpenGL ES injection per app, plus permissions + boot-args */
+@interface InjectionPickerVC : UITableViewController
+@property (nonatomic, strong) NSMutableArray<NSMutableDictionary *> *apps;
+@property (nonatomic, strong) NSMutableSet<NSString *> *enabled;   /* app exec names currently in kern.exec_inject eagl group */
+@property (nonatomic, copy) NSString *bootargs;
+@end
+
+@implementation InjectionPickerVC
+
+#define EAGL_LIB @"/redwood/lib/libhakios-eagl.dylib"
+
+/* parse kern.exec_inject: find the ";"-group whose library is EAGL_LIB, return its app names */
+static NSMutableSet<NSString *> *enabled_apps(NSString *conf) {
+	NSMutableSet<NSString *> *out = [NSMutableSet set];
+	for (NSString *group in [conf componentsSeparatedByString:@";"]) {
+		NSArray<NSString *> *words = [[group stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
+		    componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+		if (words.count >= 1 && [words[0] isEqualToString:EAGL_LIB]) {
+			for (NSUInteger i = 1; i < words.count; i++)
+				if (words[i].length) [out addObject:words[i]];
+		}
+	}
+	return out;
+}
+
+static int write_kern_exec_inject(NSString *conf) {
+	const char *c = [conf UTF8String] ?: "";
+	return sysctlbyname("kern.exec_inject", NULL, NULL, (void *)(uintptr_t)c, strlen(c) + 1) == 0 ? 0 : errno;
+}
+
+- (void)viewDidLoad {
+	[super viewDidLoad];
+	self.title = @"OpenGL ES injection";
+	[self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"c"];
+	/* a Done button */
+	[self.navigationItem setRightBarButtonItem:[[UIBarButtonItem alloc] initWithTitle:@"Done"
+	    style:UIBarButtonItemStyleDone target:self action:@selector(onDone)]];
+	[self.navigationItem setLeftBarButtonItem:[[UIBarButtonItem alloc] initWithTitle:@"Respring"
+	    style:UIBarButtonItemStylePlain target:self action:@selector(onRespringSelf)]];
+
+	char inject[2048]; size_t sz = sizeof(inject) - 1; memset(inject, 0, sizeof(inject));
+	if (sysctlbyname("kern.exec_inject", inject, &sz, NULL, 0) != 0) inject[0] = 0;
+	inject[sizeof(inject) - 1] = 0;
+	NSString *conf = [NSString stringWithUTF8String:inject];
+	/* stash the full conf so toggles can re-emit it without dropping other groups */
+	objc_setAssociatedObject(self, "fullconf", conf, OBJC_ASSOCIATION_COPY_NONATOMIC);
+	self.enabled = enabled_apps(conf);
+
+	char args[1024] = ""; sz = sizeof(args) - 1;
+	sysctlbyname("kern.bootargs", args, &sz, NULL, 0); args[sizeof(args) - 1] = 0;
+	self.bootargs = [NSString stringWithUTF8String:args];
+
+	/* build app list */
+	NSFileManager *fm = [NSFileManager defaultManager];
+	NSMutableArray<NSString *> *roots = [NSMutableArray arrayWithArray:@[@"/Applications", @"/private/var/Applications", @"/private/var/jb/Applications"]];
+	NSString *bundles = @"/private/var/containers/Bundle/Application";
+	NSArray<NSString *> *uuids = [fm contentsOfDirectoryAtPath:bundles error:NULL];
+	for (NSString *u in uuids ?: @[]) [roots addObject:[bundles stringByAppendingPathComponent:u]];
+
+	NSMutableArray<NSMutableDictionary *> *apps = [NSMutableArray array];
+	for (NSString *root in roots) {
+		NSArray<NSString *> *kids = [fm contentsOfDirectoryAtPath:root error:NULL];
+		for (NSString *k in kids ?: @[]) {
+			if (![k hasSuffix:@".app"]) continue;
+			NSString *appPath = [root stringByAppendingPathComponent:k];
+			NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[appPath stringByAppendingPathComponent:@"Info.plist"]];
+			if (!info) continue;
+			NSString *exec = info[@"CFBundleExecutable"] ?: [[k lastPathComponent] stringByDeletingPathExtension];
+			NSString *disp = info[@"CFBundleDisplayName"] ?: info[@"CFBundleName"] ?: exec;
+			NSString *bid = info[@"CFBundleIdentifier"] ?: @"";
+			id caps = info[@"UIRequiredDeviceCapabilities"];
+			NSString *capsStr = @"";
+			if ([caps isKindOfClass:[NSArray class]]) capsStr = [caps componentsJoinedByString:@","];
+			else if ([caps isKindOfClass:[NSDictionary class]]) capsStr = [((NSDictionary *)caps).allKeys componentsJoinedByString:@","];
+			NSString *minIOS = info[@"MinimumOSVersion"] ?: @"";
+			NSString *signedStr = @"unsigned";
+			if ([fm fileExistsAtPath:[appPath stringByAppendingPathComponent:@"SignedByEsign"]]) signedStr = @"SignedByEsign";
+			else if ([fm fileExistsAtPath:[appPath stringByAppendingPathComponent:@"_CodeSignature"]]) signedStr = @"_CodeSignature";
+			NSMutableDictionary *row = [NSMutableDictionary dictionaryWithDictionary:@{
+			    @"name": disp, @"exec": exec, @"bid": bid, @"path": appPath, @"caps": capsStr ?: @"",
+			    @"minIOS": minIOS, @"signed": signedStr}];
+			[apps addObject:row];
+		}
+	}
+	[apps sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) { return [a[@"name"] caseInsensitiveCompare:b[@"name"]]; }];
+	self.apps = apps;
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tv { return 2; }
+- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)sec { return sec == 0 ? 1 : self.apps.count; }
+- (NSString *)tableView:(UITableView *)tv titleForHeaderInSection:(NSInteger)sec { return sec == 0 ? @"Boot-args + injection" : @"Apps (checkbox = OpenGL ES injection enabled)"; }
+
+- (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)sec {
+	if (sec != 1) return nil;
+	return @"Permissions shown: CFBundleIdentifier, MinimumOSVersion, UIRequiredDeviceCapabilities, signature. Match key = executable name (CFBundleExecutable).";
+}
+
+- (CGFloat)tableView:(UITableView *)tv heightForRowAtIndexPath:(NSIndexPath *)ip { return ip.section == 0 ? 140 : 64; }
+
+- (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)ip {
+	UITableViewCell *cell = [tv dequeueReusableCellWithIdentifier:@"c" forIndexPath:ip];
+	if (ip.section == 0) {
+		cell.textLabel.numberOfLines = 0;
+		cell.textLabel.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightRegular];
+		NSString *conf = (NSString *)objc_getAssociatedObject(self, "fullconf");
+		cell.textLabel.text = [NSString stringWithFormat:
+		    @"kern.bootargs:\n%@\n\nkern.exec_inject:\n%@", self.bootargs ?: @"", conf ?: @""];
+		cell.selectionStyle = UITableViewCellSelectionStyleNone;
+		return cell;
+	}
+	NSDictionary *row = self.apps[ip.row];
+	NSString *exec = row[@"exec"];
+	cell.textLabel.text = row[@"name"];
+	cell.textLabel.font = [UIFont boldSystemFontOfSize:15];
+	cell.detailTextLabel.text = [NSString stringWithFormat:@"exec=%@  id=%@\nmin iOS %@  sign=%@  caps=%@",
+	    exec, row[@"bid"], row[@"minIOS"], row[@"signed"], [row[@"caps"] length] ? row[@"caps"] : @"(none)"];
+	cell.detailTextLabel.numberOfLines = 2;
+	cell.detailTextLabel.font = [UIFont monospacedSystemFontOfSize:10 weight:UIFontWeightRegular];
+	UISwitch *sw = [[UISwitch alloc] init];
+	sw.on = [self.enabled containsObject:exec];
+	sw.tag = ip.row;
+	[sw addTarget:self action:@selector(onToggle:) forControlEvents:UIControlEventValueChanged];
+	cell.accessoryView = sw;
+	cell.selectionStyle = UITableViewCellSelectionStyleNone;
+	return cell;
+}
+
+- (void)onToggle:(UISwitch *)sw {
+	NSDictionary *row = self.apps[sw.tag];
+	NSString *exec = row[@"exec"];
+	if (sw.on) [self.enabled addObject:exec]; else [self.enabled removeObject:exec];
+	/* rebuild kern.exec_inject, preserving non-eagl groups, replacing eagl group with current enabled set */
+	NSString *full = (NSString *)objc_getAssociatedObject(self, "fullconf");
+	NSMutableArray<NSString *> *groups = [NSMutableArray array];
+	NSMutableArray<NSString *> *kept = [NSMutableArray array];
+	for (NSString *g in [full componentsSeparatedByString:@";"]) {
+		NSString *trimmed = [g stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+		if (!trimmed.length) continue;
+		NSArray<NSString *> *w = [trimmed componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+		NSString *lib = w.count ? w[0] : @"";
+		if (lib.length && ![lib isEqualToString:EAGL_LIB]) [kept addObject:trimmed];
+	}
+	[groups addObjectsFromArray:kept];
+	if (self.enabled.count) {
+		NSString *eagl = [EAGL_LIB stringByAppendingString:@" "];
+		eagl = [eagl stringByAppendingString:[[self.enabled allObjects] componentsJoinedByString:@" "]];
+		[groups addObject:eagl];
+	}
+	NSMutableString *newconf = [NSMutableString string];
+	for (NSUInteger i = 0; i < groups.count; i++) { if (i) [newconf appendString:@";"]; [newconf appendString:groups[i]]; }
+	int err = write_kern_exec_inject(newconf);
+	if (err != 0) {
+		if (sw.on) [self.enabled removeObject:exec]; else [self.enabled addObject:exec];
+		[self.tableView reloadData];
+		UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"kern.exec_inject write failed"
+		    message:[NSString stringWithFormat:@"%s (%d)", strerror(err), err] preferredStyle:UIAlertControllerStyleAlert];
+		[ac addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+		[self presentViewController:ac animated:YES completion:nil];
+		return;
+	}
+	objc_setAssociatedObject(self, "fullconf", newconf, OBJC_ASSOCIATION_COPY_NONATOMIC);
+	NSString *prefDir = @"/var/mobile/Library/Preferences";
+	[[NSFileManager defaultManager] createDirectoryAtPath:prefDir withIntermediateDirectories:YES attributes:nil error:nil];
+	NSString *eaglList = self.enabled.count ? [[self.enabled allObjects] componentsJoinedByString:@" "] : @"";
+	[eaglList writeToFile:[prefDir stringByAppendingPathComponent:@"com.hakios.eagl_apps"]
+	           atomically:YES encoding:NSUTF8StringEncoding error:nil];
+	[self.tableView reloadData];
+}
+
+- (void)onRespringSelf {
+	/* respring SpringBoard so injection re-reads kern.exec_inject on next launch */
+	int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0}; size_t sz = 0;
+	if (sysctl(mib, 4, NULL, &sz, NULL, 0) == 0 && sz > 0) {
+		struct kinfo_proc *kp = malloc(sz);
+		if (kp && sysctl(mib, 4, kp, &sz, NULL, 0) == 0) {
+			size_t n = sz / sizeof(struct kinfo_proc);
+			for (size_t i = 0; i < n; i++) if (strcmp(kp[i].kp_proc.p_comm, "SpringBoard") == 0) kill(kp[i].kp_proc.p_pid, SIGTERM);
+		}
+		free(kp);
+	}
+}
+
+- (void)onDone { [self dismissViewControllerAnimated:YES completion:nil]; }
+
+@end
+
 
 @implementation ControlVC
 
@@ -226,9 +416,20 @@ static NSString *read_audio_info(void) {
 	[stack addArrangedSubview:[self makeButton:@"Rebuild Icon Cache (uicache)"
 	    color:[UIColor colorWithRed:0.35 green:0.32 blue:0.68 alpha:1.0]
 	    action:@selector(onUicache:)]];
-	[stack addArrangedSubview:[self makeButton:@"Refresh Status"
+
+	/* userland injection: add an app to a library injected at launch (kern.exec_inject) */
+	UILabel *injHdr = [[UILabel alloc] init];
+	injHdr.text = @"USERLAND INJECTION";
+	injHdr.font = [UIFont boldSystemFontOfSize:12];
+	injHdr.textColor = [UIColor colorWithRed:0.45 green:0.75 blue:1.0 alpha:1.0];
+	[stack addArrangedSubview:injHdr];
+
+	[stack addArrangedSubview:[self makeButton:@"OpenGL ES injection…"
+	    color:[UIColor colorWithRed:0.20 green:0.45 blue:0.30 alpha:1.0]
+	    action:@selector(onPickApp:)]];
+	[stack addArrangedSubview:[self makeButton:@"Show injection"
 	    color:[UIColor colorWithRed:0.20 green:0.25 blue:0.32 alpha:1.0]
-	    action:@selector(refreshAll)]];
+	    action:@selector(onShowInjection)]];
 
 	self.sysLabel = [self addCardWithTitle:@"SYSTEM & SOC" inStack:stack];
 	self.batLabel = [self addCardWithTitle:@"BATTERY & CHARGER (MAX77865)" inStack:stack];
@@ -237,6 +438,19 @@ static NSString *read_audio_info(void) {
 	self.argsLabel = [self addCardWithTitle:@"KERNEL BOOT-ARGS" inStack:stack];
 
 	[self refreshAll];
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+	[super viewDidAppear:animated];
+	[self refreshAll];
+	[self.refreshTimer invalidate];
+	self.refreshTimer = [NSTimer scheduledTimerWithTimeInterval:2.0 target:self selector:@selector(refreshAll) userInfo:nil repeats:YES];
+}
+
+- (void)viewWillDisappear:(BOOL)animated {
+	[super viewWillDisappear:animated];
+	[self.refreshTimer invalidate];
+	self.refreshTimer = nil;
 }
 
 - (void)refreshAll {
@@ -252,8 +466,17 @@ static NSString *read_audio_info(void) {
 	gettimeofday(&now, NULL);
 	long up = (long)(now.tv_sec - bt.tv_sec);
 
-	self.sysLabel.text = [NSString stringWithFormat:@"SoC: Exynos 8895  |  Cores: %d\nRAM: %.2f GiB  |  Uptime: %ldm %lds",
-	    cpus, (double)mem / (1024.0 * 1024.0 * 1024.0), up / 60, up % 60];
+	int tBig = read_sysctl_int("kern.hakios.temp.big_mc", -273000);
+	int tLit = read_sysctl_int("kern.hakios.temp.little_mc", -273000);
+	int tGpu = read_sysctl_int("kern.hakios.temp.g3d_mc", -273000);
+	int tMax = read_sysctl_int("kern.hakios.temp.max_mc", -273000);
+	NSString *tempLine = (tMax > -273000)
+	    ? [NSString stringWithFormat:@"\nTemp: Big %.1f C | Lit %.1f C | GPU %.1f C | Max %.1f C",
+	          tBig / 1000.0, tLit / 1000.0, tGpu / 1000.0, tMax / 1000.0]
+	    : @"";
+
+	self.sysLabel.text = [NSString stringWithFormat:@"SoC: Exynos 8895  |  Cores: %d\nRAM: %.2f GiB  |  Uptime: %ldm %lds%@",
+	    cpus, (double)mem / (1024.0 * 1024.0 * 1024.0), up / 60, up % 60, tempLine];
 	self.batLabel.text = read_battery_info();
 	self.netLabel.text = read_wifi_info();
 	self.audLabel.text = read_audio_info();
@@ -262,6 +485,35 @@ static NSString *read_audio_info(void) {
 	sz = sizeof(args) - 1;
 	sysctlbyname("kern.bootargs", args, &sz, NULL, 0);
 	self.argsLabel.text = [NSString stringWithUTF8String:args];
+}
+
+/* kern.exec_inject: "LIBRARY NAME... [; LIBRARY NAME...]" (kern, CTLFLAG_RW); read now */
+static NSString *inject_conf(void) {
+	char buf[2048];
+	size_t sz = sizeof(buf) - 1;
+	memset(buf, 0, sizeof(buf));
+	if (sysctlbyname("kern.exec_inject", buf, &sz, NULL, 0) != 0) {
+		return @"";
+	}
+	buf[sizeof(buf) - 1] = 0;
+	return [NSString stringWithUTF8String:buf];
+}
+
+- (void)onPickApp:(UIButton *)btn {
+	(void)btn;
+	/* scrollable picker with checkboxes (enable + disable), permissions, boot-args */
+	InjectionPickerVC *pvc = [[InjectionPickerVC alloc] initWithStyle:UITableViewStyleGrouped];
+	UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:pvc];
+	nav.modalPresentationStyle = UIModalPresentationFormSheet;
+	[self presentViewController:nav animated:YES completion:nil];
+}
+
+- (void)onShowInjection {
+	NSString *cur = inject_conf();
+	UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"kern.exec_inject"
+	    message:(cur.length ? cur : @"(empty)") preferredStyle:UIAlertControllerStyleAlert];
+	[ac addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+	[self presentViewController:ac animated:YES completion:nil];
 }
 
 - (void)onRespring {

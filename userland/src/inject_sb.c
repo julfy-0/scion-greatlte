@@ -42,6 +42,7 @@
 #include <mach-o/dyld.h>
 #include <time.h>
 #include <IOKit/IOKitLib.h>
+#include <Block.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -248,6 +249,57 @@ fbs_unauthoritative_trust_state(__unused id self, __unused SEL cmd)
 	return FBS_APP_TRUST_STATE_TRUSTED;
 }
 
+static bool
+is_view_service_bid(const char *bid)
+{
+	return bid != NULL && (strstr(bid, "ViewService") != NULL ||
+	    strcmp(bid, "com.apple.SafariViewService") == 0 ||
+	    strcmp(bid, "com.apple.AuthenticationServicesUI") == 0 ||
+	    strcmp(bid, "com.apple.AppSSOUIService") == 0);
+}
+
+static signed char (*orig_fb_is_trusted_req)(id, SEL, id, id, id, id, id, id *);
+
+static signed char
+my_fb_is_trusted_req(id self, SEL cmd, id req, id caller, id client, id bundleInfo, id options, id *fatalError)
+{
+	id local_err = NULL;
+	id *err_ptr = fatalError != NULL ? fatalError : &local_err;
+	signed char ok = orig_fb_is_trusted_req(self, cmd, req, caller, client, bundleInfo, options, err_ptr);
+
+	if (!ok && bundleInfo != NULL) {
+		const char *bid = NULL;
+		if (class_respondsToSelector(object_getClass(bundleInfo), sel_registerName("bundleIdentifier"))) {
+			id s = ((id (*)(id, SEL))objc_msgSend)(bundleInfo, sel_registerName("bundleIdentifier"));
+			if (s != NULL) {
+				bid = ((const char *(*)(id, SEL))objc_msgSend)(s, sel_registerName("UTF8String"));
+			}
+		}
+		if (is_view_service_bid(bid)) {
+			say("hakios: SpringBoard: allowing ViewService openApplication for %s\n", bid);
+			*err_ptr = NULL;
+			return 1;
+		}
+	}
+	return ok;
+}
+
+static signed char (*orig_fb_allowlist_suspended)(id, SEL, id);
+
+static signed char
+my_fb_allowlist_suspended(id self, SEL cmd, id bundleID)
+{
+	signed char ok = orig_fb_allowlist_suspended(self, cmd, bundleID);
+
+	if (!ok && bundleID != NULL) {
+		const char *bid = ((const char *(*)(id, SEL))objc_msgSend)(bundleID, sel_registerName("UTF8String"));
+		if (is_view_service_bid(bid)) {
+			return 1;
+		}
+	}
+	return ok;
+}
+
 static void
 app_trust_hooks(void)
 {
@@ -272,6 +324,33 @@ app_trust_hooks(void)
 	}
 	say("hakios: SpringBoard: app trust hooks: facade=%s sigsvc=%s legacy=%s unauth=%s sigver=%s\n",
 	    res[0], res[1], res[2], res[3], res[4]);
+
+	if (objc_getClass("FBSystemService") == nil) {
+		dlopen("/System/Library/PrivateFrameworks/FrontBoard.framework/FrontBoard", RTLD_LAZY);
+	}
+	Class fb_cls = objc_getClass("FBSystemService");
+	const char *tr_res = "NO", *al_res = "NO";
+	if (fb_cls != NULL) {
+		Method m1 = class_getInstanceMethod(fb_cls,
+		    sel_registerName("_isTrustedRequest:forCaller:fromClient:forBundleInfo:withOptions:fatalError:"));
+		if (m1 != NULL) {
+			if (method_getImplementation(m1) != (IMP)my_fb_is_trusted_req) {
+				orig_fb_is_trusted_req = (signed char (*)(id, SEL, id, id, id, id, id, id *))
+				    method_setImplementation(m1, (IMP)my_fb_is_trusted_req);
+			}
+			tr_res = "ok";
+		}
+		Method m2 = class_getInstanceMethod(fb_cls,
+		    sel_registerName("_isAllowListedLaunchSuspendedApp:"));
+		if (m2 != NULL) {
+			if (method_getImplementation(m2) != (IMP)my_fb_allowlist_suspended) {
+				orig_fb_allowlist_suspended = (signed char (*)(id, SEL, id))
+				    method_setImplementation(m2, (IMP)my_fb_allowlist_suspended);
+			}
+			al_res = "ok";
+		}
+	}
+	say("hakios: SpringBoard: ViewService trust hooks: trustedReq=%s allowSuspended=%s\n", tr_res, al_res);
 }
 
 extern const void *_dyld_get_shared_cache_range(size_t *length);
@@ -3040,6 +3119,223 @@ brightness_bridge(const char *arguments)
 	dispatch_resume(timer);
 }
 
+/* ---- Control Center Night Shift (CBBlueLightClient -> kern.hakios.night_shift) ----------------- */
+
+typedef struct {
+	int hour;
+	int minute;
+} hakios_cb_time_t;
+
+typedef struct {
+	hakios_cb_time_t fromTime;
+	hakios_cb_time_t toTime;
+} hakios_cb_schedule_t;
+
+typedef struct {
+	BOOL active;
+	BOOL enabled;
+	BOOL sunSchedulePermitted;
+	int mode;
+	hakios_cb_schedule_t schedule;
+	unsigned long long disableFlags;
+	BOOL available;
+} hakios_cb_status_t;
+
+static int ns_saved_pct = 75;
+#define NS_NOTIFY_MAX 8
+static struct {
+	id client;
+	void (^block)(hakios_cb_status_t *);
+} ns_notifiers[NS_NOTIFY_MAX];
+
+static void
+cb_fill_status(hakios_cb_status_t *status, int pct)
+{
+	memset(status, 0, sizeof(*status));
+	status->active = (pct > 0);
+	status->enabled = (pct > 0);
+	status->sunSchedulePermitted = NO;
+	status->mode = 0;
+	status->disableFlags = 0;
+	status->available = YES;
+}
+
+static void
+cb_fire_notifications(int pct)
+{
+	for (int i = 0; i < NS_NOTIFY_MAX; i++) {
+		if (ns_notifiers[i].block != NULL) {
+			void (^blk)(hakios_cb_status_t *) = Block_copy(ns_notifiers[i].block);
+			dispatch_async(dispatch_get_main_queue(), ^{
+				hakios_cb_status_t st;
+				cb_fill_status(&st, pct);
+				blk(&st);
+				Block_release(blk);
+			});
+		}
+	}
+}
+
+static int
+ns_get_pct(void)
+{
+	int val = 0;
+	size_t sz = sizeof(val);
+	if (sysctlbyname("kern.hakios.night_shift", &val, &sz, NULL, 0) != 0) {
+		return 0;
+	}
+	return val;
+}
+
+static void
+ns_set_pct(int pct)
+{
+	if (pct < 0) pct = 0;
+	if (pct > 100) pct = 100;
+	sysctlbyname("kern.hakios.night_shift", NULL, NULL, &pct, sizeof(pct));
+	say("hakios: night_shift: Control Center -> %d%%\n", pct);
+	cb_fire_notifications(pct);
+}
+
+static BOOL
+cb_supports_blr(__unused id self, __unused SEL cmd)
+{
+	return YES;
+}
+
+static BOOL
+cb_get_status(__unused id self, __unused SEL cmd, hakios_cb_status_t *status)
+{
+	if (status != NULL) {
+		cb_fill_status(status, ns_get_pct());
+	}
+	return YES;
+}
+
+static BOOL
+cb_set_enabled(__unused id self, __unused SEL cmd, BOOL enabled)
+{
+	ns_set_pct(enabled ? ns_saved_pct : 0);
+	return YES;
+}
+
+static BOOL
+cb_set_enabled_opt(__unused id self, __unused SEL cmd, BOOL enabled, __unused int option)
+{
+	ns_set_pct(enabled ? ns_saved_pct : 0);
+	return YES;
+}
+
+static BOOL
+cb_set_active(__unused id self, __unused SEL cmd, BOOL active)
+{
+	ns_set_pct(active ? ns_saved_pct : 0);
+	return YES;
+}
+
+static BOOL
+cb_set_mode(__unused id self, __unused SEL cmd, __unused int mode)
+{
+	cb_fire_notifications(ns_get_pct());
+	return YES;
+}
+
+static BOOL
+cb_get_strength(__unused id self, __unused SEL cmd, float *strength)
+{
+	if (strength != NULL) {
+		*strength = (float)ns_saved_pct / 100.0f;
+	}
+	return YES;
+}
+
+static BOOL
+cb_set_strength_commit(__unused id self, __unused SEL cmd, float strength, BOOL commit)
+{
+	int pct = (int)(strength * 100.0f + 0.5f);
+	if (pct < 15) pct = 15;
+	if (pct > 100) pct = 100;
+	ns_saved_pct = pct;
+	if (commit && ns_get_pct() > 0) {
+		ns_set_pct(ns_saved_pct);
+	}
+	return YES;
+}
+
+static BOOL
+cb_set_strength_period(__unused id self, __unused SEL cmd, float strength, __unused float period, BOOL commit)
+{
+	return cb_set_strength_commit(self, cmd, strength, commit);
+}
+
+static void
+cb_set_notify(id self, __unused SEL cmd, void (^block)(hakios_cb_status_t *))
+{
+	int free_idx = -1;
+	for (int i = 0; i < NS_NOTIFY_MAX; i++) {
+		if (ns_notifiers[i].client == self) {
+			if (ns_notifiers[i].block != NULL) {
+				Block_release(ns_notifiers[i].block);
+				ns_notifiers[i].block = NULL;
+			}
+			if (block != NULL) {
+				ns_notifiers[i].block = Block_copy(block);
+			} else {
+				ns_notifiers[i].client = NULL;
+			}
+			return;
+		}
+		if (free_idx < 0 && ns_notifiers[i].client == NULL) {
+			free_idx = i;
+		}
+	}
+	if (block != NULL) {
+		int idx = (free_idx >= 0) ? free_idx : 0;
+		if (ns_notifiers[idx].block != NULL) {
+			Block_release(ns_notifiers[idx].block);
+		}
+		ns_notifiers[idx].client = self;
+		ns_notifiers[idx].block = Block_copy(block);
+	}
+}
+
+static const char *
+hook_cb_inst(Class cls, const char *sel_name, IMP rep)
+{
+	Method m = cls ? class_getInstanceMethod(cls, sel_registerName(sel_name)) : NULL;
+	if (m == NULL) return "NO";
+	method_setImplementation(m, rep);
+	return "ok";
+}
+
+static void
+night_shift_cc_hooks(void)
+{
+	if (objc_getClass("CBBlueLightClient") == Nil) {
+		dlopen("/System/Library/PrivateFrameworks/CoreBrightness.framework/CoreBrightness", RTLD_LAZY);
+	}
+	Class cls = objc_getClass("CBBlueLightClient");
+	const char *r_sup = "NO";
+	if (cls != Nil) {
+		Method cm = class_getClassMethod(cls, sel_registerName("supportsBlueLightReduction"));
+		if (cm != NULL) {
+			method_setImplementation(cm, (IMP)cb_supports_blr);
+			r_sup = "ok";
+		}
+	}
+	const char *r_st = hook_cb_inst(cls, "getBlueLightStatus:", (IMP)cb_get_status);
+	const char *r_en = hook_cb_inst(cls, "setEnabled:", (IMP)cb_set_enabled);
+	const char *r_eno = hook_cb_inst(cls, "setEnabled:withOption:", (IMP)cb_set_enabled_opt);
+	const char *r_act = hook_cb_inst(cls, "setActive:", (IMP)cb_set_active);
+	const char *r_not = hook_cb_inst(cls, "setStatusNotificationBlock:", (IMP)cb_set_notify);
+	(void)hook_cb_inst(cls, "setMode:", (IMP)cb_set_mode);
+	(void)hook_cb_inst(cls, "getStrength:", (IMP)cb_get_strength);
+	(void)hook_cb_inst(cls, "setStrength:commit:", (IMP)cb_set_strength_commit);
+	(void)hook_cb_inst(cls, "setStrength:withPeriod:commit:", (IMP)cb_set_strength_period);
+	say("hakios: night_shift: CBBlueLightClient hooks: supports=%s status=%s setEnabled=%s setEnabledOpt=%s setActive=%s notify=%s\n",
+	    r_sup, r_st, r_en, r_eno, r_act, r_not);
+}
+
 /*
  * The status bar's layout, for a screen of whatever width the kernel gives us.
  *
@@ -3686,6 +3982,7 @@ hakios_springboard_init(void)
 		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0) {
 			brightness_bridge(args);
 		}
+		night_shift_cc_hooks();
 	}
 	/*
 	 * Belt-and-suspenders unlock. The user can always swipe up to open the home screen -- that

@@ -2,7 +2,7 @@
 
 **Target Device:** Samsung Galaxy Note8 (`SM-N950FD`, `greatlte`, Exynos 8895, Mali-G71 MP20, 6 GiB RAM)  
 **OS Target:** HakiOS / XNU (`xnu-8796.121.2`, Darwin 22.5, iOS 16.5 `20F66`)  
-**Build & Workspace:** WSL build tree `~/scion-note8` mirrored at `C:\Users\Rafi Saputra\Downloads\note8\scion-kernel-note9\`
+**Build & Workspace:** a Linux/WSL checkout of this tree (`~/scion-note8` in the author's setup); build there, not in the Windows copy
 
 ---
 
@@ -49,7 +49,7 @@ flowchart LR
 - **DSIM0 (`0x12870000`, `hakios.s6e3ha8.c`):** AOR brightness bridge (`brightness_bridge=2`), panel sleep/wake (`panel=1 panel_blank=1`), and `panel_reset_mode=0` / `panel_restore_all=1` on `is_8895` (avoids Exynos 9810's unmapped `0x14050000` GPIO reset).
 
 ### GPU (`Mali-G71 MP20` + Mesa Panfrost + Metal/AIR)
-- **Kernel (`drivers/gpu/hakios.mali.c`, `hakios.mali.cpp`, `tools/mesa/hakios-drm/hakios.drm.c`):** Base `0x13900000`, `GPU_ID 0x60a00001` aliased to `0x6000` for Mesa 25.0.7 Panfrost (`shader=0x17771777`, `546 MHz` via ACPM DVFS, `mali=9 gpu=1`), `SUBMIT_BATCH`, shared completion page, pooled syncobj snapshots, `xnu_idle_seq`, seed-tracked D-cache clean, and client-wrapped `IOSurface` zero-copy.
+- **Kernel (`drivers/gpu/hakios.mali.c`, `hakios.mali.cpp`, `tools/mesa/hakios-drm/hakios.drm.c`):** Base `0x13900000`, `GPU_ID 0x60a00001` aliased to `0x6000` for Mesa 25.0.7 Panfrost (`shader=0x17771777`, 6-tier ACPM DVFS `G3D 260–546 / MIF 676–1794 / INT 200–667 MHz`, `gpu_cores_off()` in Doze, event-driven `mali_thread`, `mali=9 gpu=1`), `SUBMIT_BATCH`, shared completion page, pooled syncobj snapshots, `xnu_idle_seq`, seed-tracked D-cache clean, and client-wrapped `IOSurface` zero-copy.
 - **OpenGL ES (`userland/src/eagl.c`):** Implements `EAGLContext` over Panfrost with `#define fwidth(x) ((x) * 0.0 + 0.02)` for rounded supercircle UI shaders.
 - **Metal (`metal=1`, `HakiosMetal.bundle`, `libhakiosair.dylib`):** `userland/src/inject.c` (`keep_metal_from_core_animation()`) and `inject_sb.c` (`keep_metal_from_springboard()`) keep `backboardd` and `SpringBoard` on OpenGL ES while apps use `HakiosMetal.bundle` (`hakiosmetal_air.m` + `libhakiosair.dylib`). Panfrost shader disk cache is keyed by Mach-O `LC_UUID` in `/private/var/db/hakios-metal-cache` (`01777`).
 
@@ -57,22 +57,22 @@ flowchart LR
 
 ## 4. CPU, ACPM DVFS & Thermal Control
 
-- **CPU Topology (`small_cores_after=0`):** 4× Cortex-A53 (`MPIDR 0x100–0x103`, up to `1.69 GHz`) + 4× Exynos M2 (`0x000–0x003`, up to `1.794 GHz` 4-core ceiling; `2.314 GHz` panics across 4 active M2s).
-- **ACPM DVFS (`drivers/core/hakios.exynos_acpm.c`, `hakios.exynos8895_acpm_dvfs_fw.h`):** Loads 23,552-byte `exynos8895_acpm_dvfs.fw` into ACPM SRAM (`0x16500000`, `pid=3 base=0x3800`, ch `0`, `ACPM_VCLK_TYPE 0x0B040000`) for `MIF 1.794 GHz`, `INT 667 MHz`, `CPUCL0 1.69 GHz`, `CPUCL1 1.794 GHz`, `G3D 546 MHz`, plus `50 ms` display-wake clock restore.
+- **CPU Topology (`small_cores_after=0`):** 4× Cortex-A53 (`MPIDR 0x100–0x103`, `455–1690 MHz`) + 4× Exynos M2 (`0x000–0x003`, `741–2314 MHz` for 1–2 active cores, `1794 MHz` 3–4 core ceiling).
+- **ACPM DVFS (`drivers/core/hakios.exynos_acpm.c`, `hakios.exynos8895_acpm_dvfs_fw.h`):** Loads 23,552-byte `exynos8895_acpm_dvfs.fw` into ACPM SRAM (`0x16500000`, `pid=3 base=0x3800`, ch `0`, `ACPM_VCLK_TYPE 0x0B040000`), dynamically scaling `MIF` (`676–1794 MHz`), `INT` (`200–667 MHz`), `CPUCL0` (`455–1690 MHz`), `CPUCL1` (`741–2314 MHz`), `G3D` (`260–546 MHz`), plus `50 ms` display-wake clock restore.
 - **Dynamic Scaling & Thermal (`drivers/power/hakios.exynos_cpufreq.c`, `userland/src/thermald.c`):**
-  - `cpufreq_gov=1`: `650–1794 MHz` (M2) / `949–1690 MHz` (A53) with touch/frame boost and `81 °C` LITTLE / `84 °C` BIG control temps (`hot_cut_mc = 87 °C`).
-  - `TMU_TOP` (`0x10080000`) & `TMU_SUB` (`0x10084000`) (`tmu=3`) read 9 calibrated sensors, feeding `G3D`/`MIF` throttling (`75/82/88 °C`), `thermald` (`82/90/98/105 °C`), and `110 °C`/`60 °C` safety cutoff.
+  - `cpufreq_gov=1`: `741–2314 MHz` (M2) / `598–1690 MHz` (A53) awake with touch/frame boost and `68 °C` LITTLE / `72 °C` BIG control temps (`hot_cut_mc = 85 °C`); in Doze floors at `455 / 741 MHz` (`0–1%` avg load, `~46.9 °C`) with `1053 / 1248 MHz` headroom on `200 ms` windows for clean background audio.
+  - `TMU_TOP` (`0x10080000`) & `TMU_SUB` (`0x10084000`) (`tmu=3`) read 9 calibrated sensors, feeding `G3D`/`MIF` throttling, `thermald`, and `110 °C`/`60 °C` safety cutoff.
 
 ---
 
 ## 5. I2C/SPI Buses, Input, Haptics & Sensors
 
 - **Exynos 8895 `USI_V1` (`hakios.exynos_hsi2c.c`, `hakios.exynos_spi.c`):** Mode `3` = I2C, `4` = SPI, `0xA` = UART+I2C1. On `usi_mode == 3`, reads wait for `INT_DONE` and post-STOP polls are capped to `10–100 µs` to prevent 100 ms HSI2C stalls.
-- **Touch (`hakios.s6sy761.c`, `s6sy761=2`):** Samsung `sec_ts` (`y661_great`) at `0x48` on `hsi2c_23` (`0x108E0000`, `USI03`), powered by `S2MPS17` `LDO34`/`LDO35`, using repeated `START` (`!is_8895`) and automatic `CMD_SENSE_ON` recovery on I2C error and power-button wake (`hakios_s6sy761_wake()`). Double-tap wake uses `touch_blank=0` in `inject.c`.
+- **Touch (`hakios.s6sy761.c`, `s6sy761=2`):** Samsung `sec_ts` (`y661_great`) at `0x48` on `hsi2c_23` (`0x108E0000`, `USI03`), powered by `S2MPS17` `LDO34`/`LDO35`, using repeated `START` (`!is_8895`), zero-I2C Doze sleep without `CMD_SENSE_OFF`, and `10 ms` delayed `CMD_BOOT_STATUS` + `CMD_SENSE_ON` wake recovery. Double-tap wake uses `touch_blank=0` in `inject.c`.
 - **S Pen (`Wacom W9018`, `spen=3`):** At `0x56` on `hsi2c_10` (`0x10490000`), `PRESS_ON = 0`, 4-round `irq_low()` drain, side button `0x20` mapped to `HAKIOS_BUTTON_HOME`.
 - **GPIO Keys (`hakios.exynos_keys.c`, `exynos_keys=2`):** Power (`gpa2-4`), Vol+ (`gpa0-3`), Vol- (`gpa0-4`), Bixby (`gpa0-6` as Home) on ALIVE GPIO `0x164B0000`.
 - **Haptics (`max77705_haptic=1`):** `MAX77865` haptic block (`0x66` on `hsi2c_32@10970000`) + `PWM1` (`0x104C0000`, `gpd0-5 TOUT1`) + `S2MPS17` `LDO36` (`0x61`, `VDD_MOTOR_3P3`).
-- **Sensor Hub (`hakios.ssp.c`, `shub=6`):** `BCM4774` on `spi_10` (`0x108C0000`, `USI08` mode `4`), `S2MPS17` `LDO38` (`0x63`), `bcm_sensorhub_a1.bin` (`548` records), feeding CoreMotion (accel, gyro, mag, baro, proximity, light).
+- **Sensor Hub (`hakios.ssp.c`, `shub=6`):** `BCM4774` on `spi_10` (`0x108C0000`, `USI08` mode `4`), `S2MPS17` `LDO38` (`0x63`), `bcm_sensorhub_a1.bin` (`548` records loaded in `2.8 s`, returning early on `rxf[1] == 0` in `ssi_rx()` and sleeping `250 ms` in Doze), feeding CoreMotion (accel, gyro, mag, baro, proximity, light).
 
 ---
 

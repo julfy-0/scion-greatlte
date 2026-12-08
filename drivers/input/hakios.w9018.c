@@ -239,7 +239,25 @@ pen_thread(void *param, __unused wait_result_t wr)
 	say("w9018: 2: sampling started (%s)%s\n", error ? "refused" : "taken", steps < 3 ? "; packets said, nothing given to Darwin" :
 	    "; the pen's contact goes to Darwin as a touch");
 
+	extern bool hakios_panel_asleep(void);
+	bool was_asleep = false;
 	for (;;) {
+		bool asleep = hakios_panel_asleep();
+		if (asleep && !was_asleep) {
+			if (down) {
+				down = false;
+				post(HAKIOS_TOUCH_UP, last_x, last_y);
+			}
+			(void)chip_cmd(COM_SAMPLERATE_STOP);
+			was_asleep = true;
+		} else if (!asleep && was_asleep) {
+			(void)chip_cmd(COM_SAMPLERATE_START);
+			was_asleep = false;
+		}
+		if (asleep) {
+			delay_for_interval(250, NSEC_PER_MSEC);
+			continue;
+		}
 		if (!irq_low()) {
 			delay_for_interval(4, NSEC_PER_MSEC);
 			continue;

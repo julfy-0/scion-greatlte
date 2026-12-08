@@ -153,6 +153,10 @@
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t pe_arm_get_soc_base_phys(void);
 extern kern_return_t thread_terminate(thread_t thread);
+extern int thread_block(void *continuation);
+extern wait_result_t assert_wait_deadline(event_t event, wait_interrupt_t interruptible, uint64_t deadline);
+extern kern_return_t thread_wakeup_prim(event_t event, boolean_t one_thread, wait_result_t result);
+extern bool hakios_panel_asleep(void);
 extern void loader_log_line(const char *line);
 extern void HakiosBTNodeStart(const uint8_t *hci_address, uint32_t speed);
 extern void delay(int usec);
@@ -1285,12 +1289,13 @@ hakios_bt_console(const char *arg)
 static struct tty *bt_tty;
 static volatile bool pump_running;
 static volatile SInt32 kctl_owns;       /* 1 while a com.apple.uart.bluetooth client has the UART (below) */
+static int bt_pump_event;
 static void kctl_pump(int *in);
 
 static void
 bt_tty_start(__unused struct tty *tp)
 {
-	/* the pump takes t_outq within a millisecond */
+	(void)thread_wakeup_prim((event_t)&bt_pump_event, FALSE, THREAD_AWAKENED);
 }
 
 static int
@@ -1310,6 +1315,7 @@ static void
 bt_tty_pump(__unused void *arg, __unused wait_result_t w)
 {
 	static uint8_t buf[256];
+	uint32_t idle_streak = 0;
 
 	for (;;) {
 		struct tty *tp = bt_tty;
@@ -1336,8 +1342,18 @@ bt_tty_pump(__unused void *arg, __unused wait_result_t w)
 		if (kctl_owns) {
 			kctl_pump(&in);
 		}
-		if (out == 0 && in == 0) {
-			sleep_ms(1);
+		if (out != 0 || in != 0) {
+			idle_streak = 0;
+		} else {
+			if (idle_streak < 1000) {
+				idle_streak++;
+			}
+			uint32_t wait_ms = (idle_streak < 200) ? 1u : (hakios_panel_asleep() ? 50u : 10u);
+			uint64_t wait_span;
+
+			nanoseconds_to_absolutetime((uint64_t)wait_ms * NSEC_PER_MSEC, &wait_span);
+			(void)assert_wait_deadline((event_t)&bt_pump_event, THREAD_UNINT, mach_absolute_time() + wait_span);
+			(void)thread_block(NULL);
 		}
 	}
 }
@@ -1723,6 +1739,9 @@ kctl_send(__unused kern_ctl_ref ref, u_int32_t unit, __unused void *unitinfo, mb
 		}
 	}
 	mbuf_freem(m);
+	if (error == 0) {
+		(void)thread_wakeup_prim((event_t)&bt_pump_event, FALSE, THREAD_AWAKENED);
+	}
 	return error;
 }
 

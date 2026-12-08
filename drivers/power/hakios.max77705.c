@@ -44,6 +44,7 @@
  */
 #include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_time.h>
@@ -145,6 +146,7 @@ static const struct battery_board *board = &battery_boards[0];
 static bool is_greatlte;
 static vm_offset_t adc;
 #define POLL_MS         5000
+extern bool hakios_panel_asleep(void);
 
 static struct hakios_hsi2c bus = {
 	.name = "max77705",
@@ -746,8 +748,11 @@ haptic_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 			peak = v > peak ? v : peak;
 		}
 		if (peak > HAPTIC_SILENT_BELOW) {
-			heard_us = now_us();
 			heard_peak = peak;
+			__atomic_thread_fence(__ATOMIC_SEQ_CST);
+			heard_us = now_us();
+			__atomic_thread_fence(__ATOMIC_SEQ_CST);
+			(void)thread_wakeup_prim((event_t)&heard_us, FALSE, THREAD_AWAKENED);
 		}
 	}
 	return error;
@@ -770,7 +775,10 @@ static const struct cdevsw haptic_cdevsw = {
 static void
 haptic_thread(__unused void *arg, __unused wait_result_t result)
 {
-	for (unsigned tick = 1;; tick++) {
+	uint64_t last_log_us = now_us();
+	uint32_t last_buzzes = 0;
+
+	for (;;) {
 		uint64_t now = now_us();
 		bool wanted = heard_us != 0 && now - heard_us < HAPTIC_ACTIVE_US;
 
@@ -786,10 +794,22 @@ haptic_thread(__unused void *arg, __unused wait_result_t result)
 		} else {
 			motor_still();
 		}
-		if (tick % (60 * 500) == 0) {
-			say("max77705: haptic: a minute: %u buzzes, %u cut at %u ms\n", buzzes, capped, HAPTIC_MAX_MS);
+		if (buzzes != last_buzzes && now - last_log_us >= 60000000ull) {
+			say("max77705: haptic: %u buzzes, %u cut at %u ms\n", buzzes, capped, HAPTIC_MAX_MS);
+			last_buzzes = buzzes;
+			last_log_us = now;
 		}
-		delay_for_interval(2, NSEC_PER_MSEC);
+		if (wanted || motor_on) {
+			delay_for_interval(2, NSEC_PER_MSEC);
+		} else {
+			assert_wait((event_t)&heard_us, THREAD_UNINT);
+			__atomic_thread_fence(__ATOMIC_SEQ_CST);
+			if (heard_us != 0 && now_us() - heard_us < HAPTIC_ACTIVE_US) {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+			} else {
+				thread_block(THREAD_CONTINUE_NULL);
+			}
+		}
 	}
 }
 
@@ -1082,7 +1102,7 @@ battery_thread(void *arg, __unused wait_result_t result)
 		} else if (++failed == 10) {
 			say("max77705: 10 reads in a row have failed (%x); still trying\n", bus.last_error);
 		}
-		delay_for_interval(POLL_MS, NSEC_PER_MSEC);
+		delay_for_interval(hakios_panel_asleep() ? (POLL_MS * 3u) : POLL_MS, NSEC_PER_MSEC);
 	}
 out:
 	if (steps < 5) {

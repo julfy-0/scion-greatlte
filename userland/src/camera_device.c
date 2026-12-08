@@ -431,7 +431,7 @@ static const struct camera {
 	double          focal_length, f_number, pixel_size, fov;
 	int             formats[2][3];  /* sensor width, height, frames a second of "Photo" and of a video format */
 } cameras[2] = {
-	{ 1, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", true, 4.0, 1.8, 1.22, 65.0,
+	{ 1, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", false, 4.0, 1.8, 1.22, 65.0,
 	  { { 4032, 3024, 30 }, { 4224, 2376, 60 } } },        /* "Photo", "Video-60" */
 	{ 2, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", false, 2.87, 2.2, 1.0, 70.0,
 	  { { 3088, 2320, 30 }, { 3840, 2160, 30 } } },        /* "Photo", "Video-30" */
@@ -460,6 +460,7 @@ struct stream {
 	volatile bool   graph_running;  /* the capture graph has started this stream: frames may be given out */
 	bool            worker_started;
 	int             torch;
+	int             device_orientation;  /* the capture graph's DeviceOrientation (AVCaptureVideoOrientation) */
 	uint64_t        frames, stills_given;
 };
 
@@ -569,7 +570,9 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 
 		value = CFArrayCreate(NULL, (const void **)&srgb, 1, &kCFTypeArrayCallBacks);
 		CFRelease(srgb);
-	} else if (key_is(key, "ColorSpace") || key_is(key, "DeviceOrientation") || key_is(key, "FlashMode")) {
+	} else if (key_is(key, "DeviceOrientation")) {
+		value = number_i(s->device_orientation);
+	} else if (key_is(key, "ColorSpace") || key_is(key, "FlashMode")) {
 		value = number_i(0);
 	} else if (key_is(key, "HasAutoFocusPositionSensor") || key_is(key, "HighCurrentTorchEnabled") ||
 	    key_is(key, "DeferAdditionOfAttachments")) {
@@ -767,6 +770,17 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		}
 		s->colour_info = value != NULL && CFGetTypeID(value) == CFDictionaryGetTypeID() ? CFRetain(value) : NULL;
 		pthread_mutex_unlock(&s->lock);
+		return 0;
+	}
+	if (key_is(key, "DeviceOrientation")) {
+		int64_t o = 0;
+		if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
+			CFNumberGetValue(value, kCFNumberSInt64Type, &o);
+		}
+		if (o >= 1 && o <= 4) {
+			s->device_orientation = (int)o;
+		}
+		say_once("stream: device orientation set", key, value);
 		return 0;
 	}
 	if (key_is(key, "TorchLevel")) {
@@ -1127,8 +1141,9 @@ colour_temperature(const struct isp *isp)
 enum { AF_WATCH, AF_STEADY, AF_CLIMB, AF_SWEEP, AF_FINE_SEARCH, AF_SETTLE };
 #define AF_NEAR         16              /* (off the stop at 0) */
 #define AF_FAR          768             /* (its module file's actuator region goes to 700; near 1023 the PM8008i's LDO5 said over-current) */
-#define AF_STEP         48
-#define AF_FINE         12
+#define AF_STEP         84
+#define AF_SLEW         192
+#define AF_FINE         24
 
 struct af {
 	int             state;
@@ -1154,8 +1169,8 @@ af_go(int device, struct af *af, uint32_t target)
 	struct hakios_camera_command c = { .command = HAKIOS_CAMERA_FOCUS };
 
 	af->target = target < AF_NEAR ? AF_NEAR : target > AF_FAR ? AF_FAR : target;
-	c.a = af->at < af->target ? (af->target - af->at > AF_STEP ? af->at + AF_STEP : af->target) :
-	    (af->at - af->target > AF_STEP ? af->at - AF_STEP : af->target);
+	c.a = af->at < af->target ? (af->target - af->at > AF_SLEW ? af->at + AF_SLEW : af->target) :
+	    (af->at - af->target > AF_SLEW ? af->at - AF_SLEW : af->target);
 	af->at = c.a;
 	/*
 	 * The lens settles in a few milliseconds; what is spoilt is the frame being exposed while it moved
@@ -1173,7 +1188,7 @@ static void
 af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const uint8_t *raw, const float window[4], bool locked)
 {
 	float level, sharpness;
-	unsigned needed = f->gain >= 16 * f->gain_unity ? 2 : 1;      /* (in the dark, two frames to a measurement) */
+	unsigned needed = 1;
 
 	if (f->focus == HAKIOS_CAMERA_NO_FOCUS) {
 		return;
@@ -1206,7 +1221,7 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 			af->unlike = 0;
 			return;
 		}
-		if (af->sharpness > 0 && ++af->unlike < 30) {
+		if (af->sharpness > 0 && ++af->unlike < 10) {
 			return;
 		}
 		af->state = AF_STEADY;
@@ -1222,7 +1237,7 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 		}
 		af->last_sharpness = sharpness;
 		af->last_level = level;
-		if (af->steady < 10 && !af->now) {
+		if (af->steady < 3 && !af->now) {
 			return;
 		}
 		af->now = false;
@@ -1270,8 +1285,8 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 			return;
 		}
 		af->state = AF_FINE_SEARCH;
-		af->fine_to = af->best + 2 * AF_FINE > AF_FAR ? AF_FAR : af->best + 2 * AF_FINE;
-		af_go(device, af, af->best > 2 * AF_FINE + AF_NEAR ? af->best - 2 * AF_FINE : AF_NEAR);
+		af->fine_to = af->best + AF_FINE > AF_FAR ? AF_FAR : af->best + AF_FINE;
+		af_go(device, af, af->best > AF_FINE + AF_NEAR ? af->best - AF_FINE : AF_NEAR);
 		return;
 	}
 	case AF_SWEEP:
@@ -1280,7 +1295,7 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 			af->best = af->at;
 			af->best_sharpness = sharpness;
 			af->worse = 0;
-		} else if (sharpness < af->best_sharpness * 0.85f) {
+		} else if (sharpness < af->best_sharpness * 0.90f) {
 			af->worse++;
 		}
 		if (af->worse < 2 && (int)af->at + af->way * AF_STEP >= AF_NEAR && (int)af->at + af->way * AF_STEP <= AF_FAR) {
@@ -1288,8 +1303,8 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 			return;
 		}
 		af->state = AF_FINE_SEARCH;
-		af->fine_to = af->best + 2 * AF_FINE > AF_FAR ? AF_FAR : af->best + 2 * AF_FINE;
-		af_go(device, af, af->best > 2 * AF_FINE + AF_NEAR ? af->best - 2 * AF_FINE : AF_NEAR);
+		af->fine_to = af->best + AF_FINE > AF_FAR ? AF_FAR : af->best + AF_FINE;
+		af_go(device, af, af->best > AF_FINE + AF_NEAR ? af->best - AF_FINE : AF_NEAR);
 		return;
 	case AF_FINE_SEARCH:
 		if (sharpness > af->best_sharpness) {
@@ -1424,7 +1439,8 @@ worker(void *context)
 		isp_say = hakios_camera_say;
 	isp.zoom = s->zoom;
 		isp.bias = s->bias > 0 ? s->bias : 1;
-		isp.turned = s->camera->turned;
+		isp.turned = s->camera->turned;   /* no in-frame rotation: both cameras' tables say false */
+		isp.no_vflip = false;
 		if (isp_ae(&isp, f, &st, &c)) {
 			(void)write(device, &c, sizeof(c));
 		} else if (isp.asked && s->frames % 10 == 0) {
@@ -1770,6 +1786,7 @@ stream_create(CFAllocatorRef allocator, const struct camera *camera, CFStringRef
 	pthread_mutex_init(&s->lock, NULL);
 	pthread_mutex_init(&s->metadata_lock, NULL);
 	s->torch = -1;
+	s->device_orientation = 1;   /* AVCaptureVideoOrientationPortrait until the graph sets it */
 	s->min_fps = 2;
 	s->zoom = 1;
 	s->af_window[0] = s->af_window[1] = 0.3f;
@@ -1930,19 +1947,25 @@ hakios_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, C
 	if ((stream[0] = stream_create(allocator, &cameras[0], port_back)) == NULL) {
 		return ERR_UNSUPPORTED;
 	}
+	if ((stream[1] = stream_create(allocator, &cameras[1], port_front)) == NULL) {
+		CFRelease(stream[0]);
+		return ERR_UNSUPPORTED;
+	}
 	if (derived_create(allocator, &device_vtable, device_class_id(), &device) != 0 || device == NULL) {
 		CFRelease(stream[0]);
+		CFRelease(stream[1]);
 		say("the device cannot be made");
 		return ERR_UNSUPPORTED;
 	}
 	d = derived_storage(device);
 	memset(d, 0, sizeof(*d));
-	d->streams = CFArrayCreate(NULL, (const void **)stream, 1, &kCFTypeArrayCallBacks);
-	all_streams[0] = stream[0];             /* (kept by the device's array) */
-	all_streams[1] = NULL;                  /* one sensor on this phone: no switching (it crashed mediaserverd) */
+	d->streams = CFArrayCreate(NULL, (const void **)stream, 2, &kCFTypeArrayCallBacks);
+	all_streams[0] = stream[0];
+	all_streams[1] = stream[1];
 	d->supported = supported(device_props, sizeof(device_props) / sizeof(device_props[0]));
 	CFRelease(stream[0]);
+	CFRelease(stream[1]);
 	*out = device;
-	say("the device made: one stream (the phone's front sensor, shown as the back camera)");
+	say("the device made: two streams (back S5K3M3, front S5K3H1)");
 	return 0;
 }

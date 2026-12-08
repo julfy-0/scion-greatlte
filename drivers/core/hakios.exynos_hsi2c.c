@@ -17,10 +17,40 @@
  * (github.com/ntdevlabs/exynos9810-woa), which does the same and runs on the hardware.
  */
 #include <kern/clock.h>
+#include <kern/locks.h>
 #include <libkern/libkern.h>
 #include <mach/mach_time.h>
 #include <mach/mach_types.h>
 #include <sys/hakios.exynos_hsi2c.h>
+
+/* A controller can be described by two drivers (the Note8's S2MPB02 is both the camera's PMIC and the
+ * flashlight). They use separate bus structs and virtual mappings of the same registers, so the transfers
+ * and the controller's setup must be serialised on one lock. lck_mtx is recursive, so a driver that holds
+ * it and calls reset() (which also locks) is fine. */
+static LCK_GRP_DECLARE(hsi2c_share_grp, "hakios-hsi2c");
+static LCK_MTX_DECLARE(hsi2c_share_lock, &hsi2c_share_grp);
+
+void *
+hakios_hsi2c_shared_lock(void)
+{
+	return &hsi2c_share_lock;
+}
+
+static inline void
+bus_lock(struct hakios_hsi2c *bus)
+{
+	if (bus->lock != NULL) {
+		lck_mtx_lock((lck_mtx_t *)bus->lock);
+	}
+}
+
+static inline void
+bus_unlock(struct hakios_hsi2c *bus)
+{
+	if (bus->lock != NULL) {
+		lck_mtx_unlock((lck_mtx_t *)bus->lock);
+	}
+}
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern void delay(int usec);
@@ -98,10 +128,10 @@ bool
 hakios_hsi2c_map(struct hakios_hsi2c *bus, int (*say)(const char *, ...))
 {
 	bus->regs = ml_io_map(bus->regs_pa, 0x1000);
-	bus->usi = map_word(bus->usi_mode_pa);
+	bus->usi = bus->usi_mode_pa ? map_word(bus->usi_mode_pa) : 0;
 	bus->cmu = bus->cmu_pa ? ml_io_map(bus->cmu_pa, bus->cmu_size) : 0;
 	bus->pins = bus->pins_pa ? map_word(bus->pins_pa) : 0;
-	if (!bus->regs || !bus->usi || (bus->cmu_pa && !bus->cmu) || (bus->pins_pa && !bus->pins)) {
+	if (!bus->regs || (bus->usi_mode_pa && !bus->usi) || (bus->cmu_pa && !bus->cmu) || (bus->pins_pa && !bus->pins)) {
 		say("%s: a block of the bus could not be mapped\n", bus->name);
 		return false;
 	}
@@ -109,7 +139,8 @@ hakios_hsi2c_map(struct hakios_hsi2c *bus, int (*say)(const char *, ...))
 		uint32_t div = bus->div ? rd(bus->cmu, bus->div) : 0;
 
 		say("%s: USI mode %x (4 is I2C), CMU mux %x, divider %x (400 MHz / %u = %u MHz if the mux takes the 400 MHz "
-		    "branch; assumed %u), gates %x %x %x %x, Q-channel %x\n", bus->name, *(volatile uint32_t *)bus->usi,
+		    "branch; assumed %u), gates %x %x %x %x, Q-channel %x\n", bus->name,
+		    bus->usi ? *(volatile uint32_t *)bus->usi : 0,
 		    bus->mux ? rd(bus->cmu, bus->mux) : 0, div, (div & 0xf) + 1, 400 / ((div & 0xf) + 1), bus->ipclk_mhz,
 		    bus->ngates > 0 ? rd(bus->cmu, bus->gates[0]) : 0, bus->ngates > 1 ? rd(bus->cmu, bus->gates[1]) : 0,
 		    bus->ngates > 2 ? rd(bus->cmu, bus->gates[2]) : 0, bus->ngates > 3 ? rd(bus->cmu, bus->gates[3]) : 0,
@@ -124,6 +155,7 @@ hakios_hsi2c_map(struct hakios_hsi2c *bus, int (*say)(const char *, ...))
 void
 hakios_hsi2c_power(struct hakios_hsi2c *bus)
 {
+	bus_lock(bus);
 	for (uint32_t i = 0; bus->cmu && i < bus->ngates; i++) {
 		wr(bus->cmu, bus->gates[i], rd(bus->cmu, bus->gates[i]) | CMU_GATE_MANUAL | CMU_GATE_ON);
 	}
@@ -134,8 +166,10 @@ hakios_hsi2c_power(struct hakios_hsi2c *bus)
 		if (bus->cmu && bus->mux && bus->ipclk_mhz == 26) {
 			wr(bus->cmu, bus->mux, rd(bus->cmu, bus->mux) & ~(1u << 4));
 		}
-		*(volatile uint32_t *)bus->usi = (*(volatile uint32_t *)bus->usi & ~0xfu) | bus->usi_mode;
-	} else {
+		if (bus->usi) {
+			*(volatile uint32_t *)bus->usi = (*(volatile uint32_t *)bus->usi & ~0xfu) | bus->usi_mode;
+		}
+	} else if (bus->usi) {
 		*(volatile uint32_t *)bus->usi = USI_MODE_I2C;
 	}
 	if (bus->pins) {
@@ -151,6 +185,7 @@ hakios_hsi2c_power(struct hakios_hsi2c *bus)
 		*(volatile uint32_t *)(bus->pins + 8) &= ~bus->pins_mask;
 		__atomic_clear(&hsi2c_pin_lock, __ATOMIC_RELEASE);
 	}
+	bus_unlock(bus);
 }
 
 /*
@@ -196,7 +231,8 @@ hakios_hsi2c_reset(struct hakios_hsi2c *bus)
 	vm_offset_t r = bus->regs;
 	uint32_t ctl_master = bus->usi_mode ? (CTL_CS_ENB | CTL_MASTER) : CTL_MASTER;
 
-	if (!bus->usi_mode) {
+	bus_lock(bus);
+	if (!bus->usi_mode && bus->usi) {
 		wr(r, USI_CON, 0);
 	}
 	wr(r, INT_STAT, rd(r, INT_STAT));
@@ -208,6 +244,7 @@ hakios_hsi2c_reset(struct hakios_hsi2c *bus)
 	wr(r, TRAILING, bus->usi_mode ? 0xf : 0xffffff);
 	wr(r, TIMEOUT, rd(r, TIMEOUT) & ~(1u << 31));
 	wr(r, CONF, rd(r, CONF) | CONF_AUTO);
+	bus_unlock(bus);
 }
 
 uint32_t
@@ -219,6 +256,7 @@ hakios_hsi2c_message(struct hakios_hsi2c *bus, uint8_t addr, bool reading, uint8
 	uint64_t deadline;
 	bool late = false;
 
+	bus_lock(bus);
 	bus->transfers++;
 	if (bus->usi_mode && (rd(r, TRANS_STATUS) & 0xfu) == 0xcu) {
 		hakios_hsi2c_reset(bus);
@@ -291,8 +329,10 @@ hakios_hsi2c_message(struct hakios_hsi2c *bus, uint8_t addr, bool reading, uint8
 			    bus->pins ? *(volatile uint32_t *)bus->pins : 0, bus->pins ? *(volatile uint32_t *)(bus->pins + 4) : 0);
 		}
 		hakios_hsi2c_reset(bus);
+		bus_unlock(bus);
 		return bus->last_error;
 	}
+	bus_unlock(bus);
 	return 0;
 }
 

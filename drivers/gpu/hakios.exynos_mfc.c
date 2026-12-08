@@ -362,6 +362,7 @@ carve_free(uint64_t phys)
 }
 
 extern int hakios_surface_mfc_frame(uint32_t sid, uint64_t *y, uint64_t *uv, uint32_t *y_stride, uint32_t *uv_stride, uint32_t *y_bytes, uint32_t *uv_bytes);
+extern void hakios_surface_bump_seed(uint32_t sid);
 
 static void *
 mfc_alloc(uint32_t bytes)
@@ -748,6 +749,10 @@ inst_frame(uint32_t bytes, uint32_t offset, uint32_t tag, bool last, uint32_t y_
 	}
 	I.used = R(D_USED_LOWER);
 	r->status = R(D_DISPLAY_STATUS);
+	if (last && (r->status & 7) == 3) {
+		r->finished = true;
+		return 0;
+	}
 	/*
 	 * A frame the firmware has decoded and not shown yet may no longer be referenced. The BSP never gives such a buffer back before it is shown, so neither does this
 	 * (not seen to matter: no test has caught it without this).
@@ -1675,6 +1680,10 @@ mfc_ioctl(dev_t dev, u_long cmd, caddr_t data, int flag __unused, proc_t p __unu
 		error = inst_frame(d->bytes, 0, d->tag, d->bytes == 0, (uint32_t)y, (uint32_t)uv, &r);
 		if (error != 0) {
 			break;
+		}
+		if (I.zc && d->bytes != 0 && d->surface != 0) {
+			__builtin_arm_dsb(15);
+			hakios_surface_bump_seed(d->surface);
 		}
 		d->finished = r.finished;
 		d->slot = r.slot;
