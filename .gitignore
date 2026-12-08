@@ -146,3 +146,8 @@ __pycache__/
 .env.*
 cli.mjs
 TRACKER_QUEUE.md
+greatlte.dtb
+greatlte.dts
+out*.txt
+*.ipsw
+*.img
